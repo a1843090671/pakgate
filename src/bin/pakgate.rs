@@ -62,6 +62,9 @@ enum Command {
         /// 密码；套娃一层层要密码时按顺序给：--password 1 --password 2
         #[arg(long, action = clap::ArgAction::Append)]
         password: Vec<String>,
+        /// 密码本文件：一行一个密码，解包时自动挨个试
+        #[arg(long)]
+        pwbook: Option<PathBuf>,
         /// 一路解到底：里面还套着 zip / 7z / 门就继续解
         #[arg(long)]
         deep: bool,
@@ -114,6 +117,7 @@ fn main() -> ExitCode {
             key,
             out,
             password,
+            pwbook,
             deep,
         }) => cli::run(|| {
             cli::unpack(
@@ -121,6 +125,7 @@ fn main() -> ExitCode {
                 key.as_deref(),
                 out.as_deref(),
                 &password,
+                pwbook.as_deref(),
                 deep,
             )
         }),

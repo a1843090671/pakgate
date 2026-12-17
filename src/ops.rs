@@ -1404,18 +1404,25 @@ pub struct NestedInfo {
 }
 
 /// 把已还原出来的东西继续往里解：只要一层一层都是"单文件"，就一直解到底。
-/// seed 是外层已经用过的密码：后面每一层先拿它试，试不开才调 ask 问用户。
+/// seed 是外层已经用过的密码，book 是密码本：每一层先拿它们挨个试，都试不开才调 ask 问用户。
 pub fn unpack_nested(
     out: &Path,
     seed: Option<&str>,
+    book: &[String],
     mut ask: impl FnMut(u32, &'static str, bool) -> Option<String>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<NestedInfo> {
     let mut layers = 0u32;
     let mut files = 0u64;
     let mut dirs = 0u64;
-    // 记住用过的密码：一套娃通常就一个密码，只有个别层不一样
+    // 记住用过的密码：一套娃通常就一个密码，只有个别层不一样；
+    // 再往后排上密码本里的，按用户写的顺序试
     let mut known: Vec<String> = seed.into_iter().map(|s| s.to_string()).collect();
+    for p in book {
+        if !p.is_empty() && !known.contains(p) {
+            known.push(p.clone());
+        }
+    }
 
     while let Some(inner) = nested_single(out) {
         let kind = match sniff(&inner) {

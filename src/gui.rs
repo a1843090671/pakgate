@@ -86,6 +86,10 @@ pub struct App {
     /// 等密码时给后台线程回话的口子
     ask_reply: Option<std::sync::mpsc::Sender<Option<String>>>,
     pending_ask: Option<AskState>,
+    /// 密码本：一行一个，存在用户目录里，解包时自动挨个试
+    pwbook_text: String,
+    pwbook_path: PathBuf,
+    pwbook_saved: String,
 }
 
 pub fn run(readonly: bool) -> Result<(), String> {
@@ -215,7 +219,7 @@ impl App {
             (Mode::Pack, None)
         };
 
-        Self {
+        let mut app = Self {
             mode,
             srcs: Vec::new(),
             src_is_dir: false,
@@ -246,6 +250,43 @@ impl App {
             auto_deep: true,
             ask_reply: None,
             pending_ask: None,
+            pwbook_text: {
+                let p = Self::default_pwbook_path();
+                std::fs::read_to_string(&p).unwrap_or_default()
+            },
+            pwbook_path: Self::default_pwbook_path(),
+            pwbook_saved: String::new(),
+        };
+        app.pwbook_saved = app.pwbook_text.clone();
+        app
+    }
+
+    fn default_pwbook_path() -> PathBuf {
+        let base = std::env::var_os("APPDATA")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| PathBuf::from("."));
+        base.join("pakgate").join("passwords.txt")
+    }
+
+    /// 密码本：一行一个，空行和 # 开头的行不算
+    fn book_list(text: &str) -> Vec<String> {
+        let text = text.strip_prefix('\u{feff}').unwrap_or(text);
+        text.lines()
+            .map(|l| l.trim())
+            .filter(|l| !l.is_empty() && !l.starts_with('#'))
+            .map(|l| l.to_string())
+            .collect()
+    }
+
+    fn save_pwbook(&mut self) {
+        if self.pwbook_text == self.pwbook_saved {
+            return;
+        }
+        if let Some(dir) = self.pwbook_path.parent() {
+            let _ = std::fs::create_dir_all(dir);
+        }
+        if std::fs::write(&self.pwbook_path, &self.pwbook_text).is_ok() {
+            self.pwbook_saved = self.pwbook_text.clone();
         }
     }
 
@@ -442,6 +483,7 @@ impl App {
         };
         let pack_password = password.clone();
         let auto_deep = self.auto_deep;
+        let book = Self::book_list(&self.pwbook_text);
 
         let (tx, rx) = mpsc::channel::<Msg>();
         self.rx = Some(rx);
@@ -550,70 +592,110 @@ impl App {
                         })
                         .map_err(|e| e.message())
                 },
-                Mode::Unpack => match engine {
-                    Some(engine) => {
+                Mode::Unpack => {
+                    (|| -> Result<String, String> {
+                        let engine = engine.ok_or("需要同时提供解压器和 1KB 钥匙".to_string())?;
                         let out = ops::default_out_path(&engine, None);
                         let unlocked = matches!(ops::sfx_info(&engine), Some(i) if !i.locked);
-                        let first = if let Some(kind) = legacy {
-                            ops::unpack_legacy(
-                                &engine,
-                                &out,
-                                password.as_deref(),
-                                &mut progress,
-                            )
-                            .map(|info| (info, format!("\n{}", kind.why_slow())))
-                        } else if unlocked {
-                            ops::unpack_plain(&engine, &out, password.as_deref(), &mut progress)
-                                .map(|info| (info, String::new()))
-                        } else if let Some(key) = key.as_ref() {
-                            ops::unpack(&engine, key, &out, password.as_deref(), &mut progress)
-                                .map(|info| (info, "\n完整性校验通过".to_string()))
-                        } else {
-                            Err(NegError::NoKey)
+
+                        // 先试密码框，再按顺序试密码本；谁先开用谁
+                        let mut attempts: Vec<Option<String>> = Vec::new();
+                        attempts.push(password.clone());
+                        for b in &book {
+                            if password.as_ref() != Some(b) && !attempts.iter().flatten().any(|x| x == b) {
+                                attempts.push(Some(b.clone()));
+                            }
+                        }
+
+                        let mut try_once = |pw: Option<&str>| -> crate::error::NegResult<(ops::UnpackInfo, String)> {
+                            if let Some(kind) = legacy {
+                                ops::unpack_legacy(&engine, &out, pw, &mut progress)
+                                    .map(|info| (info, format!("\n{}", kind.why_slow())))
+                            } else if unlocked {
+                                ops::unpack_plain(&engine, &out, pw, &mut progress)
+                                    .map(|info| (info, String::new()))
+                            } else if let Some(key) = key.as_ref() {
+                                ops::unpack(&engine, key, &out, pw, &mut progress)
+                                    .map(|info| (info, "\n完整性校验通过".to_string()))
+                            } else {
+                                Err(NegError::NoKey)
+                            }
                         };
-                        first
-                            .and_then(|(info, note)| {
-                                let mut files = info.files;
-                                let mut dirs = info.dirs;
-                                let mut deep_note = String::new();
-                                if auto_deep {
-                                    let nested = ops::unpack_nested(
-                                        &info.out,
-                                        password.as_deref(),
-                                        &mut ask,
-                                        &mut progress,
-                                    )?;
-                                    if nested.layers > 0 {
-                                        files = nested.files;
-                                        dirs = nested.dirs;
-                                        deep_note = format!(
-                                            "\n里面还套了 {} 层，已经一路解到底",
-                                            nested.layers
-                                        );
+
+                        let mut opened: Option<(ops::UnpackInfo, String, Option<String>)> = None;
+                        let mut last: Option<NegError> = None;
+                        for pw in &attempts {
+                            match try_once(pw.as_deref()) {
+                                Ok((info, note)) => {
+                                    opened = Some((info, note, pw.clone()));
+                                    break;
+                                }
+                                Err(e) => {
+                                    let pw_problem = ops::looks_like_password(&e);
+                                    last = Some(e);
+                                    if !pw_problem {
+                                        break;
                                     }
                                 }
-                                let text = if info.out.is_dir() {
-                                    format!(
-                                        "已还原到文件夹  {}\n{} 个文件 / {} 个目录{}{}",
-                                        info.out.display(),
-                                        files,
-                                        dirs,
-                                        note,
-                                        deep_note
-                                    )
-                                } else {
-                                    format!(
-                                        "已还原到文件  {}\n完整性校验通过{}",
-                                        info.out.display(),
-                                        deep_note
-                                    )
-                                };
-                                Ok(text)
-                            })
-                            .map_err(|e| e.message())
-                    }
-                    None => Err("需要同时提供解压器和 1KB 钥匙".to_string()),
-                },
+                            }
+                        }
+
+                        let (info, note, used_pw) = match opened {
+                            Some(v) => v,
+                            None => {
+                                let tried = attempts.iter().flatten().count();
+                                let pw_problem =
+                                    last.as_ref().map(ops::looks_like_password).unwrap_or(false);
+                                if pw_problem && tried > 1 {
+                                    return Err(format!(
+                                        "密码都不对：密码框加密码本一共试了 {} 个",
+                                        tried
+                                    ));
+                                }
+                                return Err(last
+                                    .map(|e| e.message())
+                                    .unwrap_or_else(|| "打不开这个文件".to_string()));
+                            }
+                        };
+
+                        let mut files = info.files;
+                        let mut dirs = info.dirs;
+                        let mut deep_note = String::new();
+                        if auto_deep {
+                            let nested = ops::unpack_nested(
+                                &info.out,
+                                used_pw.as_deref(),
+                                &book,
+                                &mut ask,
+                                &mut progress,
+                            )
+                            .map_err(|e| e.message())?;
+                            if nested.layers > 0 {
+                                files = nested.files;
+                                dirs = nested.dirs;
+                                deep_note =
+                                    format!("\n里面还套了 {} 层，已经一路解到底", nested.layers);
+                            }
+                        }
+                        let text = if info.out.is_dir() {
+                            format!(
+                                "已还原到文件夹  {}\n{} 个文件 / {} 个目录{}{}",
+                                info.out.display(),
+                                files,
+                                dirs,
+                                note,
+                                deep_note
+                            )
+                        } else {
+                            format!(
+                                "已还原到文件  {}\n完整性校验通过{}",
+                                info.out.display(),
+                                deep_note
+                            )
+                        };
+                        Ok(text)
+                    })()
+                }
             };
 
             let _ = tx.send(Msg::Finished(result));
@@ -662,6 +744,7 @@ impl App {
         ui.add_space(10.0);
         self.password_row(ui);
         self.deep_row(ui);
+        self.pwbook_row(ui);
         self.sfx_row(ui);
         ui.add_space(14.0);
         self.action_row(ui, ctx);
@@ -1020,6 +1103,45 @@ impl App {
                 );
             });
         });
+    }
+
+    /// 密码本：平时把常用的几个密码存着，解包时自动挨个试
+    fn pwbook_row(&mut self, ui: &mut egui::Ui) {
+        if self.mode != Mode::Unpack {
+            return;
+        }
+        let count = Self::book_list(&self.pwbook_text).len();
+        let title = if count > 0 {
+            format!("密码本（{} 个，解包时自动试）", count)
+        } else {
+            "密码本（可放多个密码，解包时自动试）".to_string()
+        };
+        ui.add_space(4.0);
+        egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(MUTED))
+            .default_open(false)
+            .show(ui, |ui| {
+                ui.add_space(4.0);
+                let resp = ui.add(
+                    egui::TextEdit::multiline(&mut self.pwbook_text)
+                        .desired_rows(4)
+                        .hint_text("一行一个密码；空行和 # 开头的行不算")
+                        .desired_width(f32::INFINITY),
+                );
+                if resp.changed() {
+                    self.save_pwbook();
+                }
+                ui.add_space(4.0);
+                ui.label(
+                    RichText::new(format!("保存在 {}", self.pwbook_path.display()))
+                        .size(10.5)
+                        .color(MUTED),
+                );
+                ui.label(
+                    RichText::new("明文存着，别把网银、主邮箱这种密码写进来")
+                        .size(10.5)
+                        .color(MUTED),
+                );
+            });
     }
 
     fn password_row(&mut self, ui: &mut egui::Ui) {

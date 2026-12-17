@@ -127,6 +127,7 @@ pub fn unpack(
     key: Option<&Path>,
     out: Option<&Path>,
     passwords: &[String],
+    pwbook: Option<&Path>,
     deep: bool,
 ) -> NegResult<()> {
     // 拆分模式：传入的可能是小启动器，真实数据在同名 .negdata
@@ -134,83 +135,87 @@ pub fn unpack(
     let engine = resolved.as_deref().unwrap_or(engine);
     let out = ops::default_out_path(engine, out);
     println!("打开   {}", engine.display());
-    let mut verified = false;
-    // 命令行给的密码按顺序用：外层先用掉一个，套娃里每层再拿一个
-    let mut next_pw = 0usize;
-    let take_pw = |next: &mut usize| -> Option<String> {
-        let p = passwords.get(*next).cloned();
-        if p.is_some() {
-            *next += 1;
+
+    // 密码本：命令行的 --password 和 --pwbook 里的密码合在一起，按顺序挨个试
+    let mut book: Vec<String> = passwords.to_vec();
+    if let Some(p) = pwbook {
+        let text = std::fs::read_to_string(p)
+            .map_err(|e| NegError::Io(format!("读密码本失败：{}", e)))?;
+        let text = text.strip_prefix('\u{feff}').unwrap_or(&text);
+        for line in text.lines() {
+            let line = line.trim();
+            if !line.is_empty() && !line.starts_with('#') && !book.iter().any(|b| b == line) {
+                book.push(line.to_string());
+            }
         }
-        p
-    };
+        println!("密码本 {} 个密码", book.len());
+    }
 
     // 先看文件头：改过后缀（比如 photo.png 其实是 zip）也认得
-    let mut outer_pw: Option<String> = None;
-    let info = match ops::sniff(engine) {
-        Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) => {
-            let kind = ops::sniff_legacy(engine).unwrap();
-            println!(
-                "格式   {}（按文件头认出来的，后缀是什么不影响）",
-                kind.name()
-            );
-            println!("       {}", kind.why_slow());
-            let mut pw: Option<String> = None;
-            loop {
-                match ops::unpack_legacy(engine, &out, pw.as_deref(), &mut progress()) {
-                    Ok(info) => {
-                        outer_pw = pw.clone();
-                        break info;
-                    }
-                    Err(e) => {
-                        if pw.is_some() || !ops::looks_like_password(&e) {
-                            return Err(e);
-                        }
-                        match take_pw(&mut next_pw).or_else(|| prompt(1, kind.name())) {
-                            Some(p) => pw = Some(p),
-                            None => return Err(e),
-                        }
-                    }
+    if let Some(kind) = ops::sniff_legacy(engine) {
+        println!(
+            "格式   {}（按文件头认出来的，后缀是什么不影响）",
+            kind.name()
+        );
+        println!("       {}", kind.why_slow());
+    }
+    let mut attempts: Vec<Option<String>> = vec![None];
+    attempts.extend(book.iter().cloned().map(Some));
+    let mut last: Option<NegError> = None;
+    let mut opened: Option<(ops::UnpackInfo, bool, Option<String>)> = None;
+
+    let try_once = |pw: Option<&str>| -> NegResult<(ops::UnpackInfo, bool)> {
+        match ops::sniff(engine) {
+            Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) => {
+                ops::unpack_legacy(engine, &out, pw, &mut progress()).map(|i| (i, false))
+            }
+            Some(ops::Kind::Rar) => Err(NegError::Io(
+                "rar 暂时解不了：先用别的工具把里面的 zip / 7z 取出来".into(),
+            )),
+            Some(ops::Kind::Data) => {
+                let key = key.ok_or(NegError::NoKey)?;
+                ops::unpack(engine, key, &out, pw, &mut progress()).map(|i| (i, true))
+            }
+            _ => {
+                let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
+                if unlocked {
+                    ops::unpack_plain(engine, &out, pw, &mut progress()).map(|i| (i, false))
+                } else {
+                    let key = key.ok_or(NegError::NoKey)?;
+                    ops::unpack(engine, key, &out, pw, &mut progress()).map(|i| (i, true))
                 }
             }
         }
-        Some(ops::Kind::Rar) => {
-            return Err(NegError::Io(
-                "rar 暂时解不了：先用别的工具把里面的 zip / 7z 取出来".into(),
-            ))
-        }
-        Some(ops::Kind::Data) => {
-            let key = key.ok_or(NegError::NoKey)?;
-            println!("钥匙   {}", key.display());
-            verified = true;
-            let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 数据"));
-            outer_pw = pw.clone();
-            ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
-        }
-        _ => {
-            let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
-            if unlocked {
-                let needs_pw = matches!(ops::sfx_info(engine), Some(i) if i.password);
-                println!(
-                    "包     {}（不上锁{}）",
-                    engine.display(),
-                    if needs_pw { "，但有密码" } else { "，直接解" }
-                );
-                let pw = if needs_pw {
-                    take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 门"))
-                } else {
-                    None
-                };
-                outer_pw = pw.clone();
-                ops::unpack_plain(engine, &out, pw.as_deref(), &mut progress())?
-            } else {
-                let key = key.ok_or(NegError::NoKey)?;
-                println!("钥匙   {}", key.display());
-                verified = true;
-                let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 门"));
-                outer_pw = pw.clone();
-                ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
+    };
+
+    for pw in &attempts {
+        match try_once(pw.as_deref()) {
+            Ok((info, verified)) => {
+                opened = Some((info, verified, pw.clone()));
+                break;
             }
+            Err(e) => {
+                let pw_problem = ops::looks_like_password(&e);
+                last = Some(e);
+                if !pw_problem {
+                    break;
+                }
+            }
+        }
+    }
+
+    let (info, verified, used_pw) = match opened {
+        Some(v) => v,
+        None => {
+            let tried = attempts.iter().flatten().count();
+            let pw_problem = last.as_ref().map(ops::looks_like_password).unwrap_or(false);
+            if pw_problem && tried > 1 {
+                return Err(NegError::Io(format!(
+                    "试了 {} 个密码都不对（命令行 + 密码本）",
+                    tried
+                )));
+            }
+            return Err(last.unwrap_or_else(|| NegError::Io("打不开这个文件".into())));
         }
     };
 
@@ -235,16 +240,13 @@ pub fn unpack(
     if deep {
         let nested = ops::unpack_nested(
             &info.out,
-            outer_pw.as_deref(),
+            used_pw.as_deref(),
+            &book,
             |layer, kind, retry| {
                 if retry {
-                    println!("      第 {layer} 层（{kind}）：上一个密码不对，再试一次");
+                    println!("      第 {layer} 层（{kind}）：上一个密码不对，再问一次");
                 }
-                let pw = take_pw(&mut next_pw).or_else(|| prompt(layer, kind));
-                if pw.is_some() {
-                    println!("      第 {layer} 层（{kind}）已给密码");
-                }
-                pw
+                prompt(layer, kind)
             },
             &mut progress(),
         )?;
