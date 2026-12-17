@@ -1254,6 +1254,21 @@ impl LegacyKind {
             LegacyKind::SevenZ => "慢的是 LZMA 这个高压缩率算法，不是本程序",
         }
     }
+
+    /// 界面切英文时用，下面两个是同一句话的英文版
+    pub fn speed_hint_en(self) -> &'static str {
+        match self {
+            LegacyKind::Zip => "about 300-400 MB/s (Deflate limit)",
+            LegacyKind::SevenZ => "about 50-100 MB/s (LZMA limit)",
+        }
+    }
+
+    pub fn why_slow_en(self) -> &'static str {
+        match self {
+            LegacyKind::Zip => "the bottleneck is Deflate, a 1993 algorithm — not pakgate",
+            LegacyKind::SevenZ => "the bottleneck is LZMA, a high-ratio algorithm — not pakgate",
+        }
+    }
 }
 
 /// 按扩展名判断是不是旧格式压缩包
