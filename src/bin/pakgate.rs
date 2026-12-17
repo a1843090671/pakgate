@@ -59,9 +59,12 @@ enum Command {
         /// 输出位置（默认自动命名）
         #[arg(long)]
         out: Option<PathBuf>,
-        /// 钥匙的密码（如果设过）
+        /// 密码；套娃一层层要密码时按顺序给：--password 1 --password 2
+        #[arg(long, action = clap::ArgAction::Append)]
+        password: Vec<String>,
+        /// 一路解到底：里面还套着 zip / 7z / 门就继续解
         #[arg(long)]
-        password: Option<String>,
+        deep: bool,
     },
     /// 查看钥匙里记录的信息
     Info {
@@ -111,7 +114,16 @@ fn main() -> ExitCode {
             key,
             out,
             password,
-        }) => cli::run(|| cli::unpack(&engine, key.as_deref(), out.as_deref(), password.as_deref())),
+            deep,
+        }) => cli::run(|| {
+            cli::unpack(
+                &engine,
+                key.as_deref(),
+                out.as_deref(),
+                &password,
+                deep,
+            )
+        }),
         Some(Command::Info { key }) => cli::run(|| cli::info(&key)),
     }
 }

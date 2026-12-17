@@ -126,46 +126,93 @@ pub fn unpack(
     engine: &Path,
     key: Option<&Path>,
     out: Option<&Path>,
-    password: Option<&str>,
+    passwords: &[String],
+    deep: bool,
 ) -> NegResult<()> {
     // 拆分模式：传入的可能是小启动器，真实数据在同名 .negdata
     let resolved = ops::resolve_package(engine);
     let engine = resolved.as_deref().unwrap_or(engine);
     let out = ops::default_out_path(engine, out);
-    println!("解压器 {}", engine.display());
+    println!("打开   {}", engine.display());
+    let mut verified = false;
+    // 命令行给的密码按顺序用：外层先用掉一个，套娃里每层再拿一个
+    let mut next_pw = 0usize;
+    let take_pw = |next: &mut usize| -> Option<String> {
+        let p = passwords.get(*next).cloned();
+        if p.is_some() {
+            *next += 1;
+        }
+        p
+    };
 
-    // 旧格式（zip / 7z）：能解，但速度受格式里的算法限制
-    if let Some(kind) = ops::legacy_kind(engine) {
-        println!("包     {}（{} 格式）", engine.display(), kind.name());
-        println!("说明   {} 格式，{}", kind.name(), kind.speed_hint());
-        println!("       {}", kind.why_slow());
-        let info = ops::unpack_legacy(engine, &out, password, &mut progress())?;
-        println!();
-        println!("✓ 已还原 {}", info.out.display());
-        println!("        {} 个文件 / {} 个目录", info.files, info.dirs);
-        return Ok(());
-    }
-
-    // 不上锁的包：没有密码就直接解，有密码就先验密码
-    let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
-    let info = if unlocked {
-        let needs_pw = matches!(ops::sfx_info(engine), Some(i) if i.password);
-        println!(
-            "包     {}（不上锁{}）",
-            engine.display(),
-            if needs_pw { "，但有密码" } else { "，直接解" }
-        );
-        ops::unpack_plain(engine, &out, password, &mut progress())?
-    } else {
-        let key = key.ok_or(NegError::NoKey)?;
-        println!("钥匙   {}", key.display());
-        ops::unpack(engine, key, &out, password, &mut progress())?
+    // 先看文件头：改过后缀（比如 photo.png 其实是 zip）也认得
+    let info = match ops::sniff(engine) {
+        Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) => {
+            let kind = ops::sniff_legacy(engine).unwrap();
+            println!(
+                "格式   {}（按文件头认出来的，后缀是什么不影响）",
+                kind.name()
+            );
+            println!("       {}", kind.why_slow());
+            let mut pw: Option<String> = None;
+            loop {
+                match ops::unpack_legacy(engine, &out, pw.as_deref(), &mut progress()) {
+                    Ok(info) => break info,
+                    Err(e) => {
+                        if pw.is_some() || !ops::looks_like_password(&e) {
+                            return Err(e);
+                        }
+                        match take_pw(&mut next_pw).or_else(|| prompt(1, kind.name())) {
+                            Some(p) => pw = Some(p),
+                            None => return Err(e),
+                        }
+                    }
+                }
+            }
+        }
+        Some(ops::Kind::Rar) => {
+            return Err(NegError::Io(
+                "rar 暂时解不了：先用别的工具把里面的 zip / 7z 取出来".into(),
+            ))
+        }
+        Some(ops::Kind::Data) => {
+            let key = key.ok_or(NegError::NoKey)?;
+            println!("钥匙   {}", key.display());
+            verified = true;
+            let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 数据"));
+            ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
+        }
+        _ => {
+            let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
+            if unlocked {
+                let needs_pw = matches!(ops::sfx_info(engine), Some(i) if i.password);
+                println!(
+                    "包     {}（不上锁{}）",
+                    engine.display(),
+                    if needs_pw { "，但有密码" } else { "，直接解" }
+                );
+                let pw = if needs_pw {
+                    take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 门"))
+                } else {
+                    None
+                };
+                ops::unpack_plain(engine, &out, pw.as_deref(), &mut progress())?
+            } else {
+                let key = key.ok_or(NegError::NoKey)?;
+                println!("钥匙   {}", key.display());
+                verified = true;
+                let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 门"));
+                ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
+            }
+        }
     };
 
     println!();
     println!("✓ 已还原 {}", info.out.display());
+    let mut files = info.files;
+    let mut dirs = info.dirs;
     if info.is_dir {
-        println!("        文件夹：{} 个文件，{} 个子目录", info.files, info.dirs);
+        println!("        文件夹：{} 个文件，{} 个子目录", files, dirs);
     } else {
         let size = std::fs::metadata(&info.out).map(|m| m.len()).unwrap_or(0);
         println!(
@@ -174,10 +221,51 @@ pub fn unpack(
             ops::human_size(size)
         );
     }
-    if !unlocked {
+    if verified {
         println!("        完整性校验通过");
     }
+
+    if deep {
+        let nested = ops::unpack_nested(
+            &info.out,
+            |layer, kind| {
+                let pw = take_pw(&mut next_pw).or_else(|| prompt(layer, kind));
+                if pw.is_some() {
+                    println!("      第 {layer} 层（{kind}）已给密码");
+                }
+                pw
+            },
+            &mut progress(),
+        )?;
+        if nested.layers > 0 {
+            files = nested.files;
+            dirs = nested.dirs;
+            println!();
+            println!("✓ 里面还套了 {} 层，已经一路解到底", nested.layers);
+            if info.out.is_dir() {
+                println!("        最终：{} 个文件，{} 个目录", files, dirs);
+            }
+        }
+    }
     Ok(())
+}
+
+/// 当场问第 N 层的密码；不是终端就直接放弃。
+fn prompt(layer: u32, kind: &str) -> Option<String> {
+    use std::io::{BufRead, IsTerminal, Write};
+    if !std::io::stdin().is_terminal() {
+        return None;
+    }
+    print!("第 {layer} 层（{kind}）需要密码，输入后回车：");
+    let _ = std::io::stdout().flush();
+    let mut line = String::new();
+    std::io::stdin().lock().read_line(&mut line).ok()?;
+    let line = line.trim_end_matches(['\r', '\n']).to_string();
+    if line.is_empty() {
+        None
+    } else {
+        Some(line)
+    }
 }
 
 pub fn info(key: &Path) -> NegResult<()> {

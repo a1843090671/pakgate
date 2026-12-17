@@ -1266,6 +1266,82 @@ pub fn legacy_kind(path: &Path) -> Option<LegacyKind> {
     }
 }
 
+/// 看文件头判断真实身份：不看扩展名，所以 photo.png 其实是 zip 也认得出来。
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Kind {
+    /// 自解压门（exe 尾部有 NGSEng01）
+    Door,
+    /// 上锁的数据文件（NEGENT04）
+    Data,
+    Zip,
+    SevenZ,
+    /// 认得出来但解不了
+    Rar,
+}
+
+impl Kind {
+    pub fn name(self) -> &'static str {
+        match self {
+            Kind::Door => "pakgate 门",
+            Kind::Data => "pakgate 数据",
+            Kind::Zip => "zip",
+            Kind::SevenZ => "7z",
+            Kind::Rar => "rar",
+        }
+    }
+
+    /// 能不能单凭这一个文件解出来
+    pub fn openable(self) -> bool {
+        matches!(self, Kind::Door | Kind::Zip | Kind::SevenZ)
+    }
+}
+
+pub fn sniff(path: &Path) -> Option<Kind> {
+    if sfx_info(path).is_some() {
+        return Some(Kind::Door);
+    }
+    let mut f = File::open(path).ok()?;
+    let mut head = [0u8; 8];
+    let _ = f.read(&mut head);
+    let kind = if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
+        Kind::Zip
+    } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
+        Kind::SevenZ
+    } else if head.starts_with(b"Rar!\x1A\x07") {
+        Kind::Rar
+    } else if head.starts_with(b"NEGENT04") {
+        Kind::Data
+    } else {
+        return None;
+    };
+    Some(kind)
+}
+
+/// 只看文件头：是不是 zip / 7z（旧格式）
+pub fn sniff_legacy(path: &Path) -> Option<LegacyKind> {
+    match sniff(path)? {
+        Kind::Zip => Some(LegacyKind::Zip),
+        Kind::SevenZ => Some(LegacyKind::SevenZ),
+        _ => None,
+    }
+}
+
+/// 这个错误是不是"得给密码才能往下解"
+pub fn looks_like_password(e: &NegError) -> bool {
+    match e {
+        NegError::NeedPassword | NegError::BadPassword => true,
+        NegError::Io(m) => {
+            let m = m.to_lowercase();
+            m.contains("password")
+                || m.contains("密码")
+                || m.contains("badpassword")
+                || m.contains("checksum")
+        }
+        _ => false,
+    }
+}
+
+
 /// 解旧格式压缩包。密码可留空；填了就当作需要密码。
 pub fn unpack_legacy(
     src: &Path,
@@ -1273,8 +1349,20 @@ pub fn unpack_legacy(
     password: Option<&str>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<UnpackInfo> {
-    let kind = legacy_kind(src).ok_or_else(|| NegError::Io("不认识的压缩格式".into()))?;
+    // 先看扩展名，再看文件头：改过名的包也能解
+    let kind = legacy_kind(src)
+        .or_else(|| sniff_legacy(src))
+        .ok_or_else(|| NegError::Io("不认识的压缩格式".into()))?;
+    unpack_legacy_as(src, kind, out, password, progress)
+}
 
+fn unpack_legacy_as(
+    src: &Path,
+    kind: LegacyKind,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<UnpackInfo> {
     if out.exists() {
         let occupied = fs::read_dir(out)
             .map(|mut d| d.next().is_some())
@@ -1305,6 +1393,137 @@ pub fn unpack_legacy(
             Err(e)
         }
     }
+}
+
+/// 套娃解开的结果
+pub struct NestedInfo {
+    /// 实际解开了几层（0 = 里面没有套娃）
+    pub layers: u32,
+    pub files: u64,
+    pub dirs: u64,
+}
+
+/// 把已还原出来的东西继续往里解：只要一层一层都是"单文件"，就一直解到底。
+/// 遇到要密码的层就调 ask（参数是层号，外层算第 1 层），返回 None 表示放弃。
+pub fn unpack_nested(
+    out: &Path,
+    mut ask: impl FnMut(u32, &'static str) -> Option<String>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<NestedInfo> {
+    let mut layers = 0u32;
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+
+    while let Some(inner) = nested_single(out) {
+        let kind = match sniff(&inner) {
+            Some(k) if k.openable() => k,
+            _ => break,
+        };
+        // 上锁的门没有钥匙解不了，留在原地让用户自己配
+        if kind == Kind::Door && !matches!(sfx_info(&inner), Some(i) if !i.locked) {
+            break;
+        }
+        layers += 1;
+        if layers > 16 {
+            return Err(NegError::Io("套了超过 16 层，先停在这里".into()));
+        }
+        let parent = out.parent().unwrap_or_else(|| Path::new("."));
+        let work = parent.join(format!(".pakgate-layer-{}-{layers}", std::process::id()));
+
+        let mut password: Option<String> = None;
+        let produced = loop {
+            let _ = fs::remove_dir_all(&work);
+            fs::create_dir_all(&work).map_err(|e| io_err("创建临时目录失败", e))?;
+            match extract_layer(&inner, kind, &work, password.as_deref(), progress) {
+                Ok(p) => break p,
+                Err(e) => {
+                    let need_ask = password.is_none() && looks_like_password(&e);
+                    if !need_ask {
+                        let _ = fs::remove_dir_all(&work);
+                        let msg = if password.is_some() {
+                            format!("第 {} 层（{}）密码不对", layers + 1, kind.name())
+                        } else {
+                            e.message()
+                        };
+                        return Err(NegError::Io(msg));
+                    }
+                    match ask(layers + 1, kind.name()) {
+                        Some(pw) => password = Some(pw),
+                        None => {
+                            let _ = fs::remove_dir_all(&work);
+                            return Err(NegError::Io("已取消".into()));
+                        }
+                    }
+                }
+            }
+        };
+
+        // 用新内容顶掉原来那一层
+        if out.is_dir() {
+            fs::remove_dir_all(out).map_err(|e| io_err("替换上一层失败", e))?;
+        } else if out.exists() {
+            fs::remove_file(out).map_err(|e| io_err("替换上一层失败", e))?;
+        }
+        fs::rename(&produced, out).map_err(|e| io_err("替换上一层失败", e))?;
+        let _ = fs::remove_dir_all(&work);
+
+        if out.is_dir() {
+            let (f, d) = count_tree(out);
+            files = f;
+            dirs = d;
+        } else {
+            files = 1;
+            dirs = 0;
+        }
+    }
+
+    Ok(NestedInfo { layers, files, dirs })
+}
+
+/// 找到"套在里面"的那一个包：允许中间隔着一层层的单文件夹，但每层只能有一个东西。
+fn nested_single(out: &Path) -> Option<PathBuf> {
+    let mut cur = out.to_path_buf();
+    for _ in 0..32 {
+        if cur.is_file() {
+            return Some(cur);
+        }
+        let mut entries: Vec<PathBuf> =
+            fs::read_dir(&cur).ok()?.flatten().map(|e| e.path()).collect();
+        if entries.len() != 1 {
+            return None;
+        }
+        cur = entries.pop()?;
+    }
+    None
+}
+
+/// 把一层解到一个空目录里，返回真正产出物的路径。
+fn extract_layer(
+    src: &Path,
+    kind: Kind,
+    work: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<PathBuf> {
+    let out = work.join(stem_of(src));
+    match kind {
+        Kind::Zip => {
+            unpack_legacy_as(src, LegacyKind::Zip, &out, password, progress)?;
+        }
+        Kind::SevenZ => {
+            unpack_legacy_as(src, LegacyKind::SevenZ, &out, password, progress)?;
+        }
+        Kind::Door => {
+            unpack_plain(src, &out, password, progress)?;
+        }
+        _ => {
+            return Err(NegError::Io(format!(
+                "这一层是 {}，没法单凭它解开",
+                kind.name()
+            )));
+        }
+    }
+    Ok(out)
 }
 
 /// 防目录穿越：拒绝绝对路径和 `..`

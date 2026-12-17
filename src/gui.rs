@@ -31,7 +31,16 @@ enum Phase {
 
 enum Msg {
     Progress(f32),
+    /// 套娃里某一层要密码，界面得弹个输入框
+    Ask { layer: u32, kind: &'static str },
     Finished(Result<String, String>),
+}
+
+/// 正在等用户输入哪一层的密码
+struct AskState {
+    layer: u32,
+    kind: &'static str,
+    input: String,
 }
 
 pub struct App {
@@ -70,6 +79,11 @@ pub struct App {
     detail: String,
     rx: Option<Receiver<Msg>>,
     topmost_released: bool,
+    /// 解完之后继续往里解（俄罗斯套娃）
+    auto_deep: bool,
+    /// 等密码时给后台线程回话的口子
+    ask_reply: Option<std::sync::mpsc::Sender<Option<String>>>,
+    pending_ask: Option<AskState>,
 }
 
 pub fn run(readonly: bool) -> Result<(), String> {
@@ -227,6 +241,9 @@ impl App {
             detail: String::new(),
             rx: None,
             topmost_released: false,
+            auto_deep: true,
+            ask_reply: None,
+            pending_ask: None,
         }
     }
 
@@ -238,6 +255,8 @@ impl App {
         self.status.clear();
         self.detail.clear();
         self.rx = None;
+        self.ask_reply = None;
+        self.pending_ask = None;
     }
 
     /// F5 / Ctrl+R：把这一趟彻底清空，回到刚打开的样子。
@@ -335,8 +354,8 @@ impl App {
                     if is_key {
                         self.key = Some(p);
                     } else {
-                        // zip / 7z 走兼容解压；自解压门自动找同名的 .negdata
-                        self.legacy = ops::legacy_kind(&p);
+                        // 先看文件头：改过后缀（photo.png 其实是 zip）也认得
+                        self.legacy = ops::sniff_legacy(&p);
                         self.engine = Some(ops::resolve_package(&p).unwrap_or(p));
                     }
                 }
@@ -365,12 +384,22 @@ impl App {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     Msg::Progress(p) => self.progress = p,
+                    Msg::Ask { layer, kind } => {
+                        self.pending_ask = Some(AskState {
+                            layer,
+                            kind,
+                            input: String::new(),
+                        });
+                        self.status = format!("第 {layer} 层（{kind}）要密码");
+                    }
                     Msg::Finished(r) => finished = Some(r),
                 }
             }
         }
         if let Some(result) = finished {
             self.rx = None;
+            self.ask_reply = None;
+            self.pending_ask = None;
             self.progress = 1.0;
             // 计时定格：成功失败都记下用了多久
             self.elapsed = self.started.take().map(|t| t.elapsed());
@@ -405,9 +434,13 @@ impl App {
             Some(self.password.clone())
         };
         let pack_password = password.clone();
+        let auto_deep = self.auto_deep;
 
         let (tx, rx) = mpsc::channel::<Msg>();
         self.rx = Some(rx);
+        let (reply_tx, reply_rx) = mpsc::channel::<Option<String>>();
+        self.ask_reply = Some(reply_tx);
+        self.pending_ask = None;
         self.phase = Phase::Running;
         self.progress = 0.0;
         self.started = Some(std::time::Instant::now());
@@ -427,6 +460,17 @@ impl App {
                 };
                 let _ = tx_progress.send(Msg::Progress(p.clamp(0.0, 1.0)));
                 ctx_progress.request_repaint();
+            };
+
+            // 套娃里某一层要密码：把问题丢回界面，等用户输入
+            let tx_ask = tx.clone();
+            let ctx_ask = gui_ctx.clone();
+            let mut ask = move |layer: u32, kind: &'static str| -> Option<String> {
+                if tx_ask.send(Msg::Ask { layer, kind }).is_err() {
+                    return None;
+                }
+                ctx_ask.request_repaint();
+                reply_rx.recv().ok().flatten()
             };
 
             let result = match mode {
@@ -503,7 +547,7 @@ impl App {
                     Some(engine) => {
                         let out = ops::default_out_path(&engine, None);
                         let unlocked = matches!(ops::sfx_info(&engine), Some(i) if !i.locked);
-                        let result = if let Some(kind) = legacy {
+                        let first = if let Some(kind) = legacy {
                             ops::unpack_legacy(
                                 &engine,
                                 &out,
@@ -520,22 +564,40 @@ impl App {
                         } else {
                             Err(NegError::NoKey)
                         };
-                        result
-                            .map(|(info, note)| {
-                                if info.is_dir {
+                        first
+                            .and_then(|(info, note)| {
+                                let mut files = info.files;
+                                let mut dirs = info.dirs;
+                                let mut deep_note = String::new();
+                                if auto_deep {
+                                    let nested =
+                                        ops::unpack_nested(&info.out, &mut ask, &mut progress)?;
+                                    if nested.layers > 0 {
+                                        files = nested.files;
+                                        dirs = nested.dirs;
+                                        deep_note = format!(
+                                            "\n里面还套了 {} 层，已经一路解到底",
+                                            nested.layers
+                                        );
+                                    }
+                                }
+                                let text = if info.out.is_dir() {
                                     format!(
-                                        "已还原到文件夹  {}\n{} 个文件 / {} 个目录{}",
+                                        "已还原到文件夹  {}\n{} 个文件 / {} 个目录{}{}",
                                         info.out.display(),
-                                        info.files,
-                                        info.dirs,
-                                        note
+                                        files,
+                                        dirs,
+                                        note,
+                                        deep_note
                                     )
                                 } else {
                                     format!(
-                                        "已还原到文件  {}\n完整性校验通过",
-                                        info.out.display()
+                                        "已还原到文件  {}\n完整性校验通过{}",
+                                        info.out.display(),
+                                        deep_note
                                     )
-                                }
+                                };
+                                Ok(text)
                             })
                             .map_err(|e| e.message())
                     }
@@ -588,6 +650,7 @@ impl App {
         self.pick_row(ui);
         ui.add_space(10.0);
         self.password_row(ui);
+        self.deep_row(ui);
         self.sfx_row(ui);
         ui.add_space(14.0);
         self.action_row(ui, ctx);
@@ -618,6 +681,82 @@ impl App {
                     });
                 }
             });
+        }
+
+        // 套娃里某一层要密码：就地弹一个输入框，不用重来
+        let mut answer: Option<Option<String>> = None;
+        if let Some(ask) = self.pending_ask.as_mut() {
+            ui.add_space(10.0);
+            let mut submit = false;
+            let mut cancel = false;
+            egui::Frame::none()
+                .fill(CARD)
+                .rounding(8.0)
+                .inner_margin(egui::Margin::same(12.0))
+                .show(ui, |ui| {
+                    ui.label(
+                        RichText::new(format!("第 {} 层（{}）要密码", ask.layer, ask.kind))
+                            .size(13.0)
+                            .strong()
+                            .color(ACCENT),
+                    );
+                    ui.add_space(6.0);
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut ask.input)
+                            .password(true)
+                            .hint_text("输完按回车")
+                            .desired_width(f32::INFINITY),
+                    );
+                    if !resp.has_focus() && ask.input.is_empty() {
+                        resp.request_focus();
+                    }
+                    ui.add_space(8.0);
+                    ui.horizontal(|ui| {
+                        let ok = !ask.input.is_empty();
+                        let go = ui.add_enabled(
+                            ok,
+                            egui::Button::new(
+                                RichText::new("解开这一层")
+                                    .size(12.5)
+                                    .color(if ok { ON_ACCENT } else { MUTED }),
+                            )
+                            .fill(if ok { ACCENT } else { CARD })
+                            .min_size(Vec2::new(120.0, 28.0)),
+                        );
+                        if ui
+                            .add(
+                                egui::Button::new(
+                                    RichText::new("不问了").size(12.5).color(MUTED),
+                                )
+                                .fill(CARD)
+                                .min_size(Vec2::new(76.0, 28.0)),
+                            )
+                            .clicked()
+                        {
+                            cancel = true;
+                        }
+                        if go.clicked()
+                            || (ui.input(|i| i.key_pressed(egui::Key::Enter)) && !ask.input.is_empty())
+                        {
+                            submit = true;
+                        }
+                    });
+                });
+            if submit {
+                answer = Some(Some(ask.input.clone()));
+            } else if cancel {
+                answer = Some(None);
+            }
+        }
+        if let Some(a) = answer {
+            if let Some(tx) = &self.ask_reply {
+                let _ = tx.send(a.clone());
+            }
+            self.pending_ask = None;
+            self.status = match a {
+                Some(_) => "正在解开下一层…".to_string(),
+                None => "停下：里面的层不解了".to_string(),
+            };
         }
         if !self.detail.is_empty() {
             ui.add_space(6.0);
@@ -769,7 +908,7 @@ impl App {
                     }
                     (Some(_), None) => "还缺那把 1KB 的钥匙（.neg）".to_string(),
                     (None, Some(_)) => "钥匙有了，解压器还没拖进来".to_string(),
-                    (None, None) => "把解压器、钥匙，或者 zip / 7z 拖进来".to_string(),
+                    (None, None) => "把包、钥匙拖进来；zip / 7z 改过后缀也认得".to_string(),
                 };
                 (first, second)
             }
@@ -836,6 +975,30 @@ impl App {
                         }
                     }
                 }
+            });
+        });
+    }
+
+    /// 还原时可选：一路解到底，把套娃拆干净
+    fn deep_row(&mut self, ui: &mut egui::Ui) {
+        if self.mode != Mode::Unpack {
+            return;
+        }
+        let running = matches!(self.phase, Phase::Running);
+        ui.add_space(6.0);
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                let on = self.auto_deep;
+                ui.checkbox(&mut self.auto_deep, opt_text("一路解到底（去掉套娃）", on, true));
+                ui.label(
+                    RichText::new(if self.auto_deep {
+                        "里面还套着 zip / 7z / 包就继续解，每层要密码会单独问"
+                    } else {
+                        "只解这一层，里面留着的包原样给你"
+                    })
+                    .size(11.0)
+                    .color(MUTED),
+                );
             });
         });
     }
@@ -1118,7 +1281,6 @@ impl eframe::App for App {
         if matches!(self.phase, Phase::Running) {
             ctx.request_repaint_after(std::time::Duration::from_millis(100));
         }
-
         let dropped = ctx.input(|i| i.raw.dropped_files.clone());
         if !dropped.is_empty() {
             let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
