@@ -1,6 +1,6 @@
-[package]
+﻿[package]
 name = "pakgate"
-version = "0.1.0"
+version = "0.1.1"
 edition = "2021"
 description = "解压优先的打包工具：单文件双击还原，另有 1KB 钥匙的门（娱乐向，非压缩竞赛）"
 

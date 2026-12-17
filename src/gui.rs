@@ -238,6 +238,42 @@ impl App {
         self.rx = None;
     }
 
+    /// F5 / Ctrl+R：把这一趟彻底清空，回到刚打开的样子。
+    /// 后台任务就算卡死了也能脱身：丢掉接收端，那个线程自己跑完就结束了。
+    fn reset_all(&mut self) {
+        let was_running = matches!(self.phase, Phase::Running);
+        self.rx = None;
+        self.reset_result();
+        self.password.clear();
+        self.src = None;
+        self.src_is_dir = false;
+        self.src_files = 0;
+        self.src_bytes = 0;
+        self.key = None;
+        self.legacy = None;
+        self.key_needs_password = false;
+        self.key_is_dir = false;
+        // 自己就是门的时候不能把门丢了，其余情况清空
+        if !self.self_is_sfx {
+            self.engine = None;
+        }
+        self.lock = self.self_locked;
+        self.sfx = true;
+        self.lz4 = true;
+        self.fast = true;
+        self.zstd = false;
+        self.mode = if self.self_is_sfx || self.readonly {
+            Mode::Unpack
+        } else {
+            Mode::Pack
+        };
+        self.status = if was_running {
+            "已重置（刚才那趟不再理会）".to_string()
+        } else {
+            "已重置".to_string()
+        };
+    }
+
     /// 把选中的文件/文件夹设为打包源，顺便统计大小。
     fn set_source(&mut self, path: PathBuf) {
         let is_dir = path.is_dir();
@@ -574,7 +610,21 @@ impl App {
             }
             _ => "钥匙丢了，门就打不开。这是设计，不是 bug。",
         };
-        ui.label(RichText::new(footer).size(11.0).color(MUTED));
+        ui.horizontal(|ui| {
+            ui.label(RichText::new(footer).size(11.0).color(MUTED));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                let hint = ui.add(
+                    egui::Label::new(RichText::new("F5 重置").size(11.0).color(MUTED))
+                        .sense(egui::Sense::click()),
+                );
+                if hint.hovered() {
+                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+                }
+                if hint.clicked() {
+                    self.reset_all();
+                }
+            });
+        });
     }
 
     fn mode_row(&mut self, ui: &mut egui::Ui) {
@@ -1023,6 +1073,14 @@ impl eframe::App for App {
         }
 
         self.pump();
+
+        // F5 或 Ctrl+R：随时可以推翻重来，不用退出程序
+        let want_reset = ctx.input(|i| {
+            i.key_pressed(egui::Key::F5) || (i.modifiers.command && i.key_pressed(egui::Key::R))
+        });
+        if want_reset {
+            self.reset_all();
+        }
 
         // 跑动中让计时器自己走，别等进度回调才刷新
         if matches!(self.phase, Phase::Running) {
