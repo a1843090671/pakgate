@@ -1404,15 +1404,18 @@ pub struct NestedInfo {
 }
 
 /// 把已还原出来的东西继续往里解：只要一层一层都是"单文件"，就一直解到底。
-/// 遇到要密码的层就调 ask（参数是层号，外层算第 1 层），返回 None 表示放弃。
+/// seed 是外层已经用过的密码：后面每一层先拿它试，试不开才调 ask 问用户。
 pub fn unpack_nested(
     out: &Path,
-    mut ask: impl FnMut(u32, &'static str) -> Option<String>,
+    seed: Option<&str>,
+    mut ask: impl FnMut(u32, &'static str, bool) -> Option<String>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<NestedInfo> {
     let mut layers = 0u32;
     let mut files = 0u64;
     let mut dirs = 0u64;
+    // 记住用过的密码：一套娃通常就一个密码，只有个别层不一样
+    let mut known: Vec<String> = seed.into_iter().map(|s| s.to_string()).collect();
 
     while let Some(inner) = nested_single(out) {
         let kind = match sniff(&inner) {
@@ -1431,14 +1434,24 @@ pub fn unpack_nested(
         let work = parent.join(format!(".pakgate-layer-{}-{layers}", std::process::id()));
 
         let mut password: Option<String> = None;
+        // 这一层已经试过哪些密码，避免拿同一个反复撞
+        let mut tried: Vec<String> = Vec::new();
         let produced = loop {
             let _ = fs::remove_dir_all(&work);
             fs::create_dir_all(&work).map_err(|e| io_err("创建临时目录失败", e))?;
             match extract_layer(&inner, kind, &work, password.as_deref(), progress) {
-                Ok(p) => break p,
+                Ok(p) => {
+                    // 这层的密码能用，放到最前面，下一层先试它
+                    if let Some(pw) = password.as_ref() {
+                        if known.first() != Some(pw) {
+                            known.retain(|k| k != pw);
+                            known.insert(0, pw.clone());
+                        }
+                    }
+                    break p;
+                }
                 Err(e) => {
-                    let need_ask = password.is_none() && looks_like_password(&e);
-                    if !need_ask {
+                    if !looks_like_password(&e) {
                         let _ = fs::remove_dir_all(&work);
                         let msg = if password.is_some() {
                             format!("第 {} 层（{}）密码不对", layers + 1, kind.name())
@@ -1447,8 +1460,21 @@ pub fn unpack_nested(
                         };
                         return Err(NegError::Io(msg));
                     }
-                    match ask(layers + 1, kind.name()) {
-                        Some(pw) => password = Some(pw),
+                    // 先拿记住的密码挨个试，都试过了才问
+                    if let Some(p) = known.iter().find(|p| !tried.contains(p)).cloned() {
+                        tried.push(p.clone());
+                        password = Some(p);
+                        continue;
+                    }
+                    // 上一个密码不对，告诉界面这是重试，别再问同一句话
+                    let retry = password.is_some();
+                    match ask(layers + 1, kind.name(), retry) {                        Some(pw) => {
+                            tried.push(pw.clone());
+                            if !known.contains(&pw) {
+                                known.insert(0, pw.clone());
+                            }
+                            password = Some(pw);
+                        }
                         None => {
                             let _ = fs::remove_dir_all(&work);
                             return Err(NegError::Io("已取消".into()));

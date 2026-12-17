@@ -32,7 +32,7 @@ enum Phase {
 enum Msg {
     Progress(f32),
     /// 套娃里某一层要密码，界面得弹个输入框
-    Ask { layer: u32, kind: &'static str },
+    Ask { layer: u32, kind: &'static str, retry: bool },
     Finished(Result<String, String>),
 }
 
@@ -40,6 +40,8 @@ enum Msg {
 struct AskState {
     layer: u32,
     kind: &'static str,
+    /// 上一次给的密码不对，正在重试
+    retry: bool,
     input: String,
 }
 
@@ -384,13 +386,18 @@ impl App {
             while let Ok(msg) = rx.try_recv() {
                 match msg {
                     Msg::Progress(p) => self.progress = p,
-                    Msg::Ask { layer, kind } => {
+                    Msg::Ask { layer, kind, retry } => {
                         self.pending_ask = Some(AskState {
                             layer,
                             kind,
+                            retry,
                             input: String::new(),
                         });
-                        self.status = format!("第 {layer} 层（{kind}）要密码");
+                        self.status = if retry {
+                            format!("第 {layer} 层（{kind}）密码不对，再试一次")
+                        } else {
+                            format!("第 {layer} 层（{kind}）要密码")
+                        };
                     }
                     Msg::Finished(r) => finished = Some(r),
                 }
@@ -465,8 +472,8 @@ impl App {
             // 套娃里某一层要密码：把问题丢回界面，等用户输入
             let tx_ask = tx.clone();
             let ctx_ask = gui_ctx.clone();
-            let mut ask = move |layer: u32, kind: &'static str| -> Option<String> {
-                if tx_ask.send(Msg::Ask { layer, kind }).is_err() {
+            let mut ask = move |layer: u32, kind: &'static str, retry: bool| -> Option<String> {
+                if tx_ask.send(Msg::Ask { layer, kind, retry }).is_err() {
                     return None;
                 }
                 ctx_ask.request_repaint();
@@ -570,8 +577,12 @@ impl App {
                                 let mut dirs = info.dirs;
                                 let mut deep_note = String::new();
                                 if auto_deep {
-                                    let nested =
-                                        ops::unpack_nested(&info.out, &mut ask, &mut progress)?;
+                                    let nested = ops::unpack_nested(
+                                        &info.out,
+                                        password.as_deref(),
+                                        &mut ask,
+                                        &mut progress,
+                                    )?;
                                     if nested.layers > 0 {
                                         files = nested.files;
                                         dirs = nested.dirs;
@@ -701,6 +712,14 @@ impl App {
                             .color(ACCENT),
                     );
                     ui.add_space(6.0);
+                    if ask.retry {
+                        ui.label(
+                            RichText::new("上一次给的密码不对，再试一次")
+                                .size(11.5)
+                                .color(DANGER),
+                        );
+                        ui.add_space(4.0);
+                    }
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut ask.input)
                             .password(true)

@@ -146,6 +146,7 @@ pub fn unpack(
     };
 
     // 先看文件头：改过后缀（比如 photo.png 其实是 zip）也认得
+    let mut outer_pw: Option<String> = None;
     let info = match ops::sniff(engine) {
         Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) => {
             let kind = ops::sniff_legacy(engine).unwrap();
@@ -157,7 +158,10 @@ pub fn unpack(
             let mut pw: Option<String> = None;
             loop {
                 match ops::unpack_legacy(engine, &out, pw.as_deref(), &mut progress()) {
-                    Ok(info) => break info,
+                    Ok(info) => {
+                        outer_pw = pw.clone();
+                        break info;
+                    }
                     Err(e) => {
                         if pw.is_some() || !ops::looks_like_password(&e) {
                             return Err(e);
@@ -180,6 +184,7 @@ pub fn unpack(
             println!("钥匙   {}", key.display());
             verified = true;
             let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 数据"));
+            outer_pw = pw.clone();
             ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
         }
         _ => {
@@ -196,12 +201,14 @@ pub fn unpack(
                 } else {
                     None
                 };
+                outer_pw = pw.clone();
                 ops::unpack_plain(engine, &out, pw.as_deref(), &mut progress())?
             } else {
                 let key = key.ok_or(NegError::NoKey)?;
                 println!("钥匙   {}", key.display());
                 verified = true;
                 let pw = take_pw(&mut next_pw).or_else(|| prompt(1, "pakgate 门"));
+                outer_pw = pw.clone();
                 ops::unpack(engine, key, &out, pw.as_deref(), &mut progress())?
             }
         }
@@ -228,7 +235,11 @@ pub fn unpack(
     if deep {
         let nested = ops::unpack_nested(
             &info.out,
-            |layer, kind| {
+            outer_pw.as_deref(),
+            |layer, kind, retry| {
+                if retry {
+                    println!("      第 {layer} 层（{kind}）：上一个密码不对，再试一次");
+                }
                 let pw = take_pw(&mut next_pw).or_else(|| prompt(layer, kind));
                 if pw.is_some() {
                     println!("      第 {layer} 层（{kind}）已给密码");
