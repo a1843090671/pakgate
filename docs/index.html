@@ -471,8 +471,18 @@ const PG = (() => {
   }
   // ---------- 顺序读取 + 按需解密 ----------
   async function readSlice(file, start, end) {
-    const ab = await file.slice(start, end).arrayBuffer();
-    return new Uint8Array(ab);
+    const blob = file.slice(start, end);
+    if (blob.arrayBuffer) {
+      const ab = await blob.arrayBuffer();
+      return new Uint8Array(ab);
+    }
+    // 老 WebView / 老 Safari 没有 Blob.arrayBuffer，退回 FileReader
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(new Uint8Array(fr.result));
+      fr.onerror = () => rej(new Error("读不了这个文件"));
+      fr.readAsArrayBuffer(blob);
+    });
   }
 
   class RawSource {
