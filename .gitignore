@@ -11,3 +11,7 @@
 
 # 打包出来的发布包
 /dist
+
+# 安卓构建中间产物（assets 里的页面是从 docs/ 复制过去的）
+/android/build
+/android/assets

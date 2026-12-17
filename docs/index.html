@@ -178,6 +178,9 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
         <button class="btn" id="saveBtn" type="button">保存 zip</button>
       </div>
       <div class="status" id="doneTip"></div>
+      <div class="btn-row" id="openRow" hidden>
+        <button class="btn ghost" id="openBtn" type="button">打开</button>
+      </div>
       <div class="btn-row">
         <button class="btn ghost small" id="againBtn" type="button">再解一个</button>
       </div>
@@ -203,6 +206,7 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
+    <span id="apkLine">安卓手机可以装 <a href="pakgate-android-0.1.1.apk">打包酱 App</a>，装完离线也能解。<br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -1198,13 +1202,18 @@ const PG = (() => {
     outName: $("outName"),
     saveBtn: $("saveBtn"),
     doneTip: $("doneTip"),
+    openRow: $("openRow"),
+    openBtn: $("openBtn"),
     againBtn: $("againBtn"),
     errCard: $("errCard"),
     errText: $("errText"),
     errReset: $("errReset"),
   };
 
-  const st = { pkg: null, info: null, key: null, keyInfo: null, result: null, url: null, busy: false };
+  const st = {
+    pkg: null, info: null, key: null, keyInfo: null,
+    result: null, url: null, busy: false, savedUri: null,
+  };
 
   function human(n) {
     const units = ["B", "KB", "MB", "GB", "TB"];
@@ -1242,10 +1251,12 @@ const PG = (() => {
     st.pkg = null;
     st.info = null;
     st.result = null;
+    st.savedUri = null;
     st.busy = false;
     el.infoCard.hidden = true;
     el.runCard.hidden = true;
     el.doneCard.hidden = true;
+    el.openRow.hidden = true;
     el.errCard.hidden = true;
     el.keyField.hidden = true;
     el.pwField.hidden = true;
@@ -1420,12 +1431,104 @@ const PG = (() => {
     el.doneTime.textContent = (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " 秒";
     el.outName.value = res.name;
     el.saveBtn.textContent = res.kind === "archive" ? "保存 zip" : "保存文件";
+    el.openRow.hidden = true;
+    st.savedUri = null;
     el.doneTip.className = "status";
     el.doneTip.textContent =
       res.kind === "archive"
-        ? "结果是一个不压缩的 zip，文件夹结构都在里面。点下面按钮交给浏览器下载。"
+        ? "结果是一个不压缩的 zip，文件夹结构都在里面。点下面按钮存下来。"
         : "这个包里是单个文件，直接存原文件；文件名可以自己改。";
     el.doneCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  const B64 = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
+  function toBase64(bytes) {
+    let out = "";
+    const n = bytes.length;
+    let i = 0;
+    for (; i + 2 < n; i += 3) {
+      const v = (bytes[i] << 16) | (bytes[i + 1] << 8) | bytes[i + 2];
+      out += B64[(v >> 18) & 63] + B64[(v >> 12) & 63] + B64[(v >> 6) & 63] + B64[v & 63];
+    }
+    const rest = n - i;
+    if (rest === 1) {
+      const v = bytes[i] << 16;
+      out += B64[(v >> 18) & 63] + B64[(v >> 12) & 63] + "==";
+    } else if (rest === 2) {
+      const v = (bytes[i] << 16) | (bytes[i + 1] << 8);
+      out += B64[(v >> 18) & 63] + B64[(v >> 12) & 63] + B64[(v >> 6) & 63] + "=";
+    }
+    return out;
+  }
+
+  function hasApp() {
+    return typeof window.PGAndroid === "object" && window.PGAndroid !== null &&
+      typeof window.PGAndroid.saveStart === "function";
+  }
+
+  // 安卓 App 里：分块交给原生写进「下载/pakgate」，不经过浏览器下载
+  async function saveViaApp(res, name, isZip) {
+    let token = "";
+    el.saveBtn.disabled = true;
+    try {
+      token = window.PGAndroid.saveStart(name, isZip ? "application/zip" : "application/octet-stream");
+      if (!token) throw new Error("应用没能创建文件");
+      const CHUNK = 256 * 1024;
+      const buf = new Uint8Array(CHUNK);
+      let fill = 0;
+      let sent = 0;
+      let painted = 0;
+      const total = res.size || 1;
+      const flush = () => {
+        if (!fill) return;
+        if (!window.PGAndroid.saveChunk(token, toBase64(buf.subarray(0, fill)))) {
+          throw new Error("写入失败");
+        }
+        sent += fill;
+        fill = 0;
+        const now = Date.now();
+        if (now - painted > 150) {
+          painted = now;
+          el.doneTip.className = "status";
+          el.doneTip.textContent =
+            "正在保存 " + Math.min(100, Math.floor((sent / total) * 100)) + "% · " +
+            human(sent) + " / " + human(res.size);
+        }
+      };
+      for (const part of res.parts) {
+        let off = 0;
+        while (off < part.length) {
+          const take = Math.min(CHUNK - fill, part.length - off);
+          buf.set(part.subarray(off, off + take), fill);
+          fill += take;
+          off += take;
+          if (fill === CHUNK) {
+            flush();
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+      flush();
+      const uri = window.PGAndroid.saveEnd(token);
+      if (!uri) throw new Error("保存失败");
+      st.savedUri = uri;
+      el.openRow.hidden = false;
+      el.doneTip.className = "status ok";
+      el.doneTip.textContent =
+        "已存到「下载/pakgate/" + name + "」。点「打开」直接看，或者去文件管理器找。";
+    } catch (e) {
+      if (token) {
+        try {
+          window.PGAndroid.saveAbort(token);
+        } catch (ignored) {
+          /* 原生侧已经收尾了 */
+        }
+      }
+      el.doneTip.className = "status err";
+      el.doneTip.textContent = "保存失败：" + (e.message || e);
+    } finally {
+      el.saveBtn.disabled = false;
+    }
   }
 
   function save() {
@@ -1435,6 +1538,10 @@ const PG = (() => {
     if (!/[\w.-]$/.test(name)) name = res.name;
     const isZip = res.kind === "archive";
     if (isZip && !/\.zip$/i.test(name)) name += ".zip";
+    if (hasApp()) {
+      saveViaApp(res, name, isZip);
+      return;
+    }
     try {
       if (st.url) URL.revokeObjectURL(st.url);
       const blob = new Blob(res.parts, {
@@ -1456,6 +1563,10 @@ const PG = (() => {
       el.doneTip.textContent = "下载失败：" + (e.message || e) + "。内容太大时手机浏览器存不下，试试用电脑解。";
     }
   }
+
+  el.openBtn.addEventListener("click", () => {
+    if (st.savedUri && hasApp()) window.PGAndroid.open(st.savedUri);
+  });
 
   el.pkg.addEventListener("change", () => inspect(el.pkg.files));
   el.keyPick.addEventListener("click", () => el.keyInput.click());
@@ -1490,6 +1601,10 @@ const PG = (() => {
 
   // 测试和调试用：核心逻辑对外暴露一份
   window.__pakgate = PG;
+  if (hasApp()) {
+    const line = $("apkLine");
+    if (line) line.hidden = true;
+  }
   el.unpackBtn.disabled = true;
 })();
 </script>

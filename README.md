@@ -55,6 +55,19 @@
 - 手机上建议 **1.5 GB 以内**：解包全程在内存里进行，更大的包请用电脑双击
 - 网页版只负责解包，不能打包；源码就是 [`docs/index.html`](docs/index.html) 一个文件
 
+## 安卓 App（可选）
+
+嫌浏览器里选文件麻烦，可以装个 60 KB 的小 App：
+
+**下载：[pakgate-android-0.1.1.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.1.apk)**
+
+- 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
+- 选包走系统文件选择器；解包结果存到「下载/pakgate/」，解完可以直接点「打开」
+- 需要 Android 10 及以上；没上架应用商店，安装时系统会提示「未知来源应用」，允许即可
+- 只解包，不能打包
+- 源码在 [`android/`](android/)，`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio
+- 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
+
 ## 为什么做这个
 
 解压慢很折磨人：几十 GB 的包，进度条爬一晚上，醒来发现还卡在 93%。
