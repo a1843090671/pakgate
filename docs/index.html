@@ -1,0 +1,1497 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<meta name="theme-color" content="#f6f3ee">
+<title>打包酱 · 网页解包</title>
+<style>
+:root{
+  --paper:#f6f3ee;
+  --card:#fffdf9;
+  --ink:#1e2422;
+  --ink-soft:#6b7772;
+  --line:#e4ded3;
+  --brand:#2f6f4f;
+  --brand-deep:#245640;
+  --brand-soft:#e7f1ea;
+  --warn:#a8621b;
+  --warn-soft:#fbf0e2;
+  --bad:#a63a30;
+  --bad-soft:#fbe9e6;
+  --radius:16px;
+  --shadow:0 1px 2px rgba(30,36,34,.05),0 8px 24px rgba(30,36,34,.06);
+}
+*{box-sizing:border-box;-webkit-tap-highlight-color:transparent}
+html,body{margin:0;padding:0}
+body{
+  background:var(--paper);
+  color:var(--ink);
+  font:16px/1.6 -apple-system,BlinkMacSystemFont,"Segoe UI","PingFang SC","Hiragino Sans GB","Microsoft YaHei",sans-serif;
+  min-height:100vh;
+  padding:env(safe-area-inset-top) env(safe-area-inset-right) env(safe-area-inset-bottom) env(safe-area-inset-left);
+}
+.wrap{max-width:640px;margin:0 auto;padding:24px 16px 40px}
+header{padding:8px 4px 20px}
+.brand{display:flex;align-items:center;gap:10px}
+.logo{
+  width:38px;height:38px;border-radius:12px;flex:0 0 auto;
+  background:linear-gradient(150deg,#35795a,#204a37);
+  color:#f6f3ee;display:grid;place-items:center;font-weight:700;font-size:18px;
+  box-shadow:0 4px 10px rgba(47,111,79,.25);
+}
+h1{font-size:20px;line-height:1.3;margin:0;letter-spacing:.5px}
+h1 small{display:block;font-size:12px;font-weight:500;color:var(--ink-soft);letter-spacing:1px;margin-top:2px}
+.lede{margin:14px 4px 0;color:var(--ink-soft);font-size:13.5px;line-height:1.7}
+.card{
+  background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
+  box-shadow:var(--shadow);padding:16px;margin-bottom:14px;
+}
+.card[hidden]{display:none}
+.drop{
+  display:block;width:100%;text-align:center;cursor:pointer;
+  border:2px dashed #cfc6b6;border-radius:var(--radius);background:#fbf8f2;
+  padding:28px 16px;transition:border-color .15s,background .15s;
+}
+.drop:hover,.drop:focus-visible{border-color:var(--brand);background:var(--brand-soft);outline:none}
+.drop .big{font-size:15px;font-weight:600;color:var(--brand-deep)}
+.drop .small{font-size:12.5px;color:var(--ink-soft);margin-top:6px}
+.drop .icon{font-size:26px;line-height:1;margin-bottom:8px}
+input[type=file]{display:none}
+.row{display:flex;align-items:center;gap:10px;padding:10px 0;border-bottom:1px solid var(--line)}
+.row:last-of-type{border-bottom:none}
+.row .k{color:var(--ink-soft);font-size:13px;flex:0 0 auto;min-width:76px}
+.row .v{font-size:13.5px;font-weight:600;word-break:break-all;text-align:right;flex:1}
+.tag{display:inline-block;padding:2px 8px;border-radius:999px;font-size:12px;font-weight:600;line-height:1.6}
+.tag.ok{background:var(--brand-soft);color:var(--brand-deep)}
+.tag.warn{background:var(--warn-soft);color:var(--warn)}
+.tag.bad{background:var(--bad-soft);color:var(--bad)}
+.field{margin-top:14px}
+.field label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
+.field .hint{font-weight:400;color:var(--ink-soft);font-size:12px;margin-left:6px}
+input[type=text],input[type=password]{
+  width:100%;padding:12px 14px;font:inherit;font-size:15px;color:var(--ink);
+  background:#fbf8f2;border:1px solid var(--line);border-radius:12px;outline:none;
+}
+input[type=text]:focus,input[type=password]:focus{border-color:var(--brand);background:#fff}
+.btn{
+  display:flex;align-items:center;justify-content:center;gap:8px;width:100%;
+  padding:14px 18px;border-radius:14px;border:1px solid transparent;
+  font:inherit;font-size:16px;font-weight:700;cursor:pointer;
+  background:var(--brand);color:#fff;
+  box-shadow:0 6px 14px rgba(47,111,79,.22);
+}
+.btn:active{transform:translateY(1px)}
+.btn[disabled]{opacity:.55;box-shadow:none;cursor:default}
+.btn.ghost{background:transparent;color:var(--brand-deep);border-color:#cddcd2;box-shadow:none}
+.btn.small{width:auto;padding:9px 14px;font-size:13.5px;border-radius:11px}
+.btn-row{display:flex;gap:10px;margin-top:14px}
+.btn-row .btn{flex:1}
+.progress{height:10px;border-radius:999px;background:#ece6da;overflow:hidden;margin:14px 0 8px}
+.progress .bar{height:100%;width:0;background:linear-gradient(90deg,#3c8462,#2f6f4f);transition:width .18s}
+.status{font-size:13px;color:var(--ink-soft);min-height:1.6em;word-break:break-word}
+.status.err{color:var(--bad)}
+.status.ok{color:var(--brand-deep);font-weight:600}
+.sum{margin:0;padding:0;list-style:none;font-size:13.5px}
+.sum li{display:flex;justify-content:space-between;gap:12px;padding:6px 0;border-bottom:1px dashed var(--line)}
+.sum li:last-child{border-bottom:none}
+.sum li span:first-child{color:var(--ink-soft);flex:0 0 auto}
+.sum li span:last-child{text-align:right;word-break:break-all;font-weight:600}
+details{margin-top:16px;border-top:1px solid var(--line);padding-top:12px}
+summary{font-size:13px;font-weight:600;color:var(--ink-soft);cursor:pointer}
+details .body{font-size:12.5px;color:var(--ink-soft);line-height:1.8;margin-top:8px}
+details .body b{color:var(--ink)}
+details .body code{font-family:ui-monospace,SFMono-Regular,Menlo,Consolas,monospace;font-size:11.5px;background:#f2ece1;padding:1px 5px;border-radius:5px}
+footer{text-align:center;color:var(--ink-soft);font-size:12px;padding:10px 4px 0;line-height:1.8}
+footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
+.sep{height:1px;background:var(--line);margin:14px 0}
+@media (min-width:560px){
+  h1{font-size:22px}
+  .wrap{padding-top:40px}
+}
+</style>
+</head>
+<body>
+<div class="wrap">
+  <header>
+    <div class="brand">
+      <div class="logo">门</div>
+      <h1>打包酱 · 网页解包<small>PAKGATE WEB UNPACK</small></h1>
+    </div>
+    <p class="lede">在手机或电脑的浏览器里直接打开 pakgate 包，不用装任何东西。<br>文件只在你自己的设备上解开，<b>不会上传到任何服务器</b>。</p>
+  </header>
+
+  <main>
+    <section class="card">
+      <label class="drop" for="pkgInput" id="dropZone">
+        <div class="icon">📦</div>
+        <div class="big" id="dropTitle">选择要打开的包</div>
+        <div class="small" id="dropHint">点这里选文件，或把包拖进来（.exe / .negdata / .engine）</div>
+      </label>
+      <input type="file" id="pkgInput" multiple>
+    </section>
+
+    <section class="card" id="infoCard" hidden>
+      <div class="row"><span class="k">包</span><span class="v" id="infoName">—</span></div>
+      <div class="row"><span class="k">体积</span><span class="v" id="infoSize">—</span></div>
+      <div class="row"><span class="k">门</span><span class="v" id="infoKind">—</span></div>
+      <div class="row"><span class="k">压缩</span><span class="v" id="infoComp">—</span></div>
+      <div class="row"><span class="k">保护</span><span class="v" id="infoProt">—</span></div>
+
+      <div class="field" id="keyField" hidden>
+        <label for="keyInput">钥匙文件<span class="hint">1KB 的 .neg 文件，和包放在一起</span></label>
+        <div class="btn-row">
+          <button class="btn ghost small" id="keyPick" type="button">选择钥匙</button>
+          <span class="status" id="keyName" style="flex:1;align-self:center;margin:0">还没有选</span>
+        </div>
+        <input type="file" id="keyInput">
+      </div>
+
+      <div class="field" id="pwField" hidden>
+        <label for="pwInput">密码<span class="hint">打包时设置的那个</span></label>
+        <input type="password" id="pwInput" autocomplete="off" placeholder="输入密码">
+      </div>
+
+      <div class="btn-row">
+        <button class="btn" id="unpackBtn" type="button">开始解包</button>
+      </div>
+      <div class="status" id="preStatus"></div>
+    </section>
+
+    <section class="card" id="runCard" hidden>
+      <div class="progress"><div class="bar" id="bar"></div></div>
+      <div class="status" id="runStatus">准备中…</div>
+    </section>
+
+    <section class="card" id="doneCard" hidden>
+      <ul class="sum">
+        <li><span>结果</span><span id="doneKind">—</span></li>
+        <li><span>文件</span><span id="doneFiles">—</span></li>
+        <li><span>大小</span><span id="doneSize">—</span></li>
+        <li><span>用时</span><span id="doneTime">—</span></li>
+      </ul>
+      <div class="field" id="nameField">
+        <label for="outName">保存为<span class="hint">可以自己改，单文件别忘写扩展名</span></label>
+        <input type="text" id="outName" autocomplete="off" spellcheck="false">
+      </div>
+      <div class="btn-row">
+        <button class="btn" id="saveBtn" type="button">保存 zip</button>
+      </div>
+      <div class="status" id="doneTip"></div>
+      <div class="btn-row">
+        <button class="btn ghost small" id="againBtn" type="button">再解一个</button>
+      </div>
+    </section>
+
+    <section class="card" id="errCard" hidden>
+      <div class="status err" id="errText"></div>
+      <div class="btn-row">
+        <button class="btn ghost small" id="errReset" type="button">重新选择</button>
+      </div>
+    </section>
+  </main>
+
+  <details>
+    <summary>它能解什么、不能解什么</summary>
+    <div class="body">
+      <p><b>能解</b>：pakgate v4 的包——双击即开的 <code>.exe</code>、放大包拆出来的 <code>.negdata</code>、上锁的 <code>.engine</code> + <code>.neg</code> 钥匙。压缩方式支持不压缩、LZ4 帧、极速 LZ4 分块、zstd 分块。</p>
+      <p><b>不能解</b>：普通 zip / 7z / rar（那是别的格式）；上锁的包如果两个文件只选了一个也不行——<code>.negdata</code> 和 <code>.neg</code> 都要有。</p>
+      <p><b>体积</b>：解包全程在内存里进行，手机上建议 <b>1.5GB 以内</b>。更大的包请用电脑上的 pakgate 双击解。</p>
+      <p><b>输出</b>：结果是一个 <code>.zip</code>（不压缩，只打包结构），用手机自带的文件管理器或任意解压 App 都能打开。</p>
+    </div>
+  </details>
+
+  <footer>
+    打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
+    页面本身没有后端，断网也能用。
+  </footer>
+</div>
+<script>
+/*! fzstd v0.1.1 | MIT | https://github.com/101arrowz/fzstd */
+!function(f){typeof module!='undefined'&&typeof exports=='object'?module.exports=f():typeof define!='undefined'&&define.amd?define(['fzstd',f]):(typeof self!='undefined'?self:this).fzstd=f()}(function(){var _e={};"use strict";var r=ArrayBuffer,t=Uint8Array,e=Uint16Array,n=Int16Array,a=Uint32Array,s=Int32Array,i=function(r,e,n){if(t.prototype.slice)return t.prototype.slice.call(r,e,n);(null==e||e<0)&&(e=0),(null==n||n>r.length)&&(n=r.length);var a=new t(n-e);return a.set(r.subarray(e,n)),a},o=function(r,e,n,a){if(t.prototype.fill)return t.prototype.fill.call(r,e,n,a);for((null==n||n<0)&&(n=0),(null==a||a>r.length)&&(a=r.length);n<a;++n)r[n]=e;return r},u=function(r,e,n,a){if(t.prototype.copyWithin)return t.prototype.copyWithin.call(r,e,n,a);for((null==n||n<0)&&(n=0),(null==a||a>r.length)&&(a=r.length);n<a;)r[e++]=r[n++]};_e.ZstdErrorCode={InvalidData:0,WindowSizeTooLarge:1,InvalidBlockType:2,FSEAccuracyTooHigh:3,DistanceTooFarBack:4,UnexpectedEOF:5};var h=["invalid zstd data","window size too large (>2046MB)","invalid block type","FSE accuracy too high","match distance too far back","unexpected EOF"],f=function(r,t,e){var n=Error(t||h[r]);if(n.code=r,Error.captureStackTrace&&Error.captureStackTrace(n,f),!e)throw n;return n},l=function(r,t,e){for(var n=0,a=0;n<e;++n)a|=r[t++]<<(n<<3);return a},v=function(r,t){return(r[t]|r[t+1]<<8|r[t+2]<<16|r[t+3]<<24)>>>0},c=function(r,e){var n=r[0]|r[1]<<8|r[2]<<16;if(3126568==n&&253==r[3]){var a=r[4],i=a>>5&1,o=a>>2&1,u=3&a,h=a>>6;8&a&&f(0);var c=6-i,b=3==u?4:u,y=l(r,c,b),p=h?1<<h:i,w=l(r,c+=b,p)+(1==h&&256),g=w;if(!i){var d=1<<10+(r[5]>>3);g=d+(d>>3)*(7&r[5])}g>2145386496&&f(1);var m=new t((1==e?w||g:e?0:g)+12);return m[0]=1,m[4]=4,m[8]=8,{b:c+p,y:0,l:0,d:y,w:e&&1!=e?e:m.subarray(12),e:g,o:new s(m.buffer,0,3),u:w,c:o,m:Math.min(131072,g)}}if(25481893==(n>>4|r[3]<<20))return v(r,4)+8;f(0)},b=function(r){for(var t=0;1<<t<=r;++t);return t-1},y=function(a,s,i){var o=4+(s<<3),u=5+(15&a[s]);u>i&&f(3);for(var h=1<<u,l=h,v=-1,c=-1,y=-1,p=h,w=new r(512+(h<<2)),g=new n(w,0,256),d=new e(w,0,256),m=new e(w,512,h),z=512+(h<<1),E=new t(w,z,h),k=new t(w,z+h);v<255&&l>0;){var A=b(l+1),T=o>>3,x=(1<<A+1)-1,F=(a[T]|a[T+1]<<8|a[T+2]<<16)>>(7&o)&x,S=(1<<A)-1,B=x-l-1,I=F&S;if(I<B?(o+=A,F=I):(o+=A+1,F>S&&(F-=B)),g[++v]=--F,-1==F?(l+=F,E[--p]=v):l-=F,!F)do{var U=o>>3;c=(a[U]|a[U+1]<<8)>>(7&o)&3,o+=2,v+=c}while(3==c)}(v>255||l)&&f(0);for(var D=0,M=(h>>1)+(h>>3)+3,W=h-1,O=0;O<=v;++O){var j=g[O];if(j<1)d[O]=-j;else for(y=0;y<j;++y){E[D]=O;do{D=D+M&W}while(D>=p)}}for(D&&f(0),y=0;y<h;++y){var C=d[E[y]]++,H=k[y]=u-b(C);m[y]=(C<<H)-h}return[o+7>>3,{b:u,s:E,n:k,t:m}]},p=function(r,n){var a=0,s=-1,i=new t(292),u=r[n],h=i.subarray(0,256),l=i.subarray(256,268),v=new e(i.buffer,268);if(u<128){var c=y(r,n+1,6),p=c[1],w=c[0]<<3,g=r[n+=u];g||f(0);for(var d=0,m=0,z=p.b,E=z,k=(++n<<3)-8+b(g);!((k-=z)<w);){var A=k>>3;if(h[++s]=p.s[d+=(r[A]|r[A+1]<<8)>>(7&k)&(1<<z)-1],(k-=E)<w)break;h[++s]=p.s[m+=(r[A=k>>3]|r[A+1]<<8)>>(7&k)&(1<<E)-1],z=p.n[d],d=p.t[d],E=p.n[m],m=p.t[m]}++s>255&&f(0)}else{for(s=u-127;a<s;a+=2){var T=r[++n];h[a]=T>>4,h[a+1]=15&T}++n}var x=0;for(a=0;a<s;++a)(I=h[a])>11&&f(0),x+=I&&1<<I-1;var F=b(x)+1,S=1<<F,B=S-x;for(B&B-1&&f(0),h[s++]=b(B)+1,a=0;a<s;++a){var I;++l[h[a]=(I=h[a])&&F+1-I]}var U=new t(S<<1),D=U.subarray(0,S),M=U.subarray(S);for(v[F]=0,a=F;a>0;--a){var W=v[a];o(M,a,W,v[a-1]=W+l[a]*(1<<F-a))}for(v[0]!=S&&f(0),a=0;a<s;++a){var O=h[a];if(O){var j=v[O];o(D,a,j,v[O]=j+(1<<F-O))}}return[n,{n:M,b:F,s:D}]},w=y(new t([81,16,99,140,49,198,24,99,12,33,196,24,99,102,102,134,70,146,4]),0,6)[1],g=y(new t([33,20,196,24,99,140,33,132,16,66,8,33,132,16,66,8,33,68,68,68,68,68,68,68,68,36,9]),0,6)[1],d=y(new t([32,132,16,66,102,70,68,68,68,68,36,73,2]),0,5)[1],m=function(r,t){for(var e=r.length,n=new s(e),a=0;a<e;++a)n[a]=t,t+=1<<r[a];return n},z=new t(new s([0,0,0,0,16843009,50528770,134678020,202050057,269422093]).buffer,0,36),E=m(z,0),k=new t(new s([0,0,0,0,0,0,0,0,16843009,50528770,117769220,185207048,252579084,16]).buffer,0,53),A=m(k,3),T=function(r,t,e){var n=r.length,a=t.length,s=r[n-1],i=(1<<e.b)-1,o=-e.b;s||f(0);for(var u=0,h=e.b,l=(n<<3)-8+b(s)-h,v=-1;l>o&&v<a;){var c=l>>3;t[++v]=e.s[u=(u<<h|(r[c]|r[c+1]<<8|r[c+2]<<16)>>(7&l))&i],l-=h=e.n[u]}l==o&&v+1==a||f(0)},x=function(r,t,e){var n=6,a=t.length+3>>2,s=a<<1,i=a+s;T(r.subarray(n,n+=r[0]|r[1]<<8),t.subarray(0,a),e),T(r.subarray(n,n+=r[2]|r[3]<<8),t.subarray(a,s),e),T(r.subarray(n,n+=r[4]|r[5]<<8),t.subarray(s,i),e),T(r.subarray(n),t.subarray(i),e)},F=function(r,n,a){var s,u=n.b,h=r[u],l=h>>1&3;n.l=1&h;var v=h>>3|r[u+1]<<5|r[u+2]<<13,c=(u+=3)+v;if(1==l){if(u>=r.length)return;return n.b=u+1,a?(o(a,r[u],n.y,n.y+=v),a):o(new t(v),r[u])}if(!(c>r.length)){if(0==l)return n.b=c,a?(a.set(r.subarray(u,c),n.y),n.y+=v,a):i(r,u,c);if(2==l){var m=r[u],F=3&m,S=m>>2&3,B=m>>4,I=0,U=0;F<2?1&S?B|=r[++u]<<4|(2&S&&r[++u]<<12):B=m>>3:(U=S,S<2?(B|=(63&r[++u])<<4,I=r[u]>>6|r[++u]<<2):2==S?(B|=r[++u]<<4|(3&r[++u])<<12,I=r[u]>>2|r[++u]<<6):(B|=r[++u]<<4|(63&r[++u])<<12,I=r[u]>>6|r[++u]<<2|r[++u]<<10)),++u;var D=a?a.subarray(n.y,n.y+n.m):new t(n.m),M=D.length-B;if(0==F)D.set(r.subarray(u,u+=B),M);else if(1==F)o(D,r[u++],M);else{var W=n.h;if(2==F){var O=p(r,u);I+=u-(u=O[0]),n.h=W=O[1]}else W||f(0);(U?x:T)(r.subarray(u,u+=I),D.subarray(M),W)}var j=r[u++];if(j){255==j?j=32512+(r[u++]|r[u++]<<8):j>127&&(j=j-128<<8|r[u++]);var C=r[u++];3&C&&f(0);for(var H=[g,d,w],L=2;L>-1;--L){var Z=C>>2+(L<<1)&3;if(1==Z){var q=new t([0,0,r[u++]]);H[L]={s:q.subarray(2,3),n:q.subarray(0,1),t:new e(q.buffer,0,1),b:0}}else 2==Z?(u=(s=y(r,u,9-(1&L)))[0],H[L]=s[1]):3==Z&&(n.t||f(0),H[L]=n.t[L])}var G=n.t=H,J=G[0],K=G[1],N=G[2],P=r[c-1];P||f(0);var Q=(c<<3)-8+b(P)-N.b,R=Q>>3,V=0,X=(r[R]|r[R+1]<<8)>>(7&Q)&(1<<N.b)-1,Y=(r[R=(Q-=K.b)>>3]|r[R+1]<<8)>>(7&Q)&(1<<K.b)-1,$=(r[R=(Q-=J.b)>>3]|r[R+1]<<8)>>(7&Q)&(1<<J.b)-1;for(++j;--j;){var _=N.s[X],rr=N.n[X],tr=J.s[$],er=J.n[$],nr=K.s[Y],ar=K.n[Y],sr=1<<nr,ir=sr+((r[R=(Q-=nr)>>3]|r[R+1]<<8|r[R+2]<<16|r[R+3]<<24)>>>(7&Q)&sr-1);R=(Q-=k[tr])>>3;var or=A[tr]+((r[R]|r[R+1]<<8|r[R+2]<<16)>>(7&Q)&(1<<k[tr])-1);R=(Q-=z[_])>>3;var ur=E[_]+((r[R]|r[R+1]<<8|r[R+2]<<16)>>(7&Q)&(1<<z[_])-1);if(R=(Q-=rr)>>3,X=N.t[X]+((r[R]|r[R+1]<<8)>>(7&Q)&(1<<rr)-1),R=(Q-=er)>>3,$=J.t[$]+((r[R]|r[R+1]<<8)>>(7&Q)&(1<<er)-1),R=(Q-=ar)>>3,Y=K.t[Y]+((r[R]|r[R+1]<<8)>>(7&Q)&(1<<ar)-1),ir>3)n.o[2]=n.o[1],n.o[1]=n.o[0],n.o[0]=ir-=3;else{var hr=ir-(0!=ur);hr?(ir=3==hr?n.o[0]-1:n.o[hr],hr>1&&(n.o[2]=n.o[1]),n.o[1]=n.o[0],n.o[0]=ir):ir=n.o[0]}for(L=0;L<ur;++L)D[V+L]=D[M+L];M+=ur;var fr=(V+=ur)-ir;if(fr<0){var lr=-fr,vr=n.e+fr;for(lr>or&&(lr=or),L=0;L<lr;++L)D[V+L]=n.w[vr+L];V+=lr,or-=lr,fr=0}for(L=0;L<or;++L)D[V+L]=D[fr+L];V+=or}if(V!=M)for(;M<D.length;)D[V++]=D[M++];else V=D.length;a?n.y+=V:D=i(D,0,V)}else if(a){if(n.y+=B,M)for(L=0;L<B;++L)D[L]=D[M+L]}else M&&(D=i(D,M));return n.b=c,D}f(2)}},S=function(r,e){if(1==r.length)return r[0];for(var n=new t(e),a=0,s=0;a<r.length;++a){var i=r[a];n.set(i,s),s+=i.length}return n};function B(r,t){for(var e=[],n=+!t,a=0,s=0;r.length;){var i=c(r,n||t);if("object"==typeof i){for(n?(t=null,i.w.length==i.u&&(e.push(t=i.w),s+=i.u)):(e.push(t),i.e=0);!i.l;){var o=F(r,i,t);o||f(5),t?i.e=i.y:(e.push(o),s+=o.length,u(i.w,0,o.length),i.w.set(o,i.w.length-o.length))}a=i.b+4*i.c}else a=i;r=r.subarray(a)}return S(e,s)}_e.decompress=B;var I=function(){function r(r){this.ondata=r,this.c=[],this.l=0,this.z=0}return r.prototype.push=function(r,e){if("number"==typeof this.s){var n=Math.min(r.length,this.s);r=r.subarray(n),this.s-=n}var a=r.length+this.l;if(!this.s){if(e){if(!a)return void this.ondata(new t(0),!0);a<5&&f(5)}else if(a<18)return this.c.push(r),void(this.l=a);if(this.l&&(this.c.push(r),r=S(this.c,a),this.c=[],this.l=0),"number"==typeof(this.s=c(r)))return this.push(r,e)}if("number"!=typeof this.s){if(a<(this.z||3))return e&&f(5),this.c.push(r),void(this.l=a);if(this.l&&(this.c.push(r),r=S(this.c,a),this.c=[],this.l=0),!this.z&&a<(this.z=2&r[this.s.b]?4:3+(r[this.s.b]>>3|r[this.s.b+1]<<5|r[this.s.b+2]<<13)))return e&&f(5),this.c.push(r),void(this.l=a);for(this.z=0;;){var s=F(r,this.s);if(!s){e&&f(5);var i=r.subarray(this.s.b);return this.s.b=0,this.c.push(i),void(this.l+=i.length)}if(this.ondata(s,!1),u(this.s.w,0,s.length),this.s.w.set(s,this.s.w.length-s.length),this.s.l){var o=r.subarray(this.s.b);return this.s=4*this.s.c,void this.push(o,e)}}}else e&&f(5)},r}();_e.Decompress=I;return _e})
+</script>
+<script>
+/* ==PAKGATE-CORE-START== */
+/*
+ * 这是 pakgate 的解包内核，纯 JS：不碰 DOM，只处理字节。
+ * 和 Rust 侧逐行对齐：尾注 64 字节、钥匙 1024 字节、AES-256-CTR（4MB 一块，
+ * IV = 块序号 8 字节大端 + 8 个 0）、分块容器 [clen][plen][data]、归档镜像 NGARCH01。
+ */
+const PG = (() => {
+  "use strict";
+
+  const SFX_MAGIC = "NGSEng01";
+  const KEY_MAGIC = "NEGENT04";
+  const ARCHIVE_MAGIC = "NGARCH01";
+  const KEY_SIZE = 1024;
+  const DEFAULT_BLOCK = 4 * 1024 * 1024;
+
+  // 尾注标记
+  const F_LOCKED = 1, F_LZ4 = 2, F_PASSWORD = 4, F_CHUNKED = 8, F_ZSTD = 16;
+  // 钥匙标记
+  const K_PASSWORD = 1, K_DIR = 2, K_LZ4 = 4, K_CHUNKED = 8, K_ZSTD = 16;
+
+  // ---------- 字节读取 ----------
+  const u16 = (b, o) => (b[o] << 8) | b[o + 1];
+  const u32 = (b, o) => ((b[o] << 24) | (b[o + 1] << 16) | (b[o + 2] << 8) | b[o + 3]) >>> 0;
+  const u32le = (b, o) => (b[o] | (b[o + 1] << 8) | (b[o + 2] << 16) | (b[o + 3] << 24)) >>> 0;
+  const u64 = (b, o) => Number((BigInt(u32(b, o)) << 32n) | BigInt(u32(b, o + 4)));
+  const ascii = (b, o, n) => String.fromCharCode.apply(null, b.subarray(o, o + n));
+
+  function be32(v) {
+    return new Uint8Array([(v >>> 24) & 255, (v >>> 16) & 255, (v >>> 8) & 255, v & 255]);
+  }
+  function be16(v) {
+    return new Uint8Array([(v >>> 8) & 255, v & 255]);
+  }
+  function le16(v) {
+    return new Uint8Array([v & 255, (v >>> 8) & 255]);
+  }
+  function le32(v) {
+    return new Uint8Array([v & 255, (v >>> 8) & 255, (v >>> 16) & 255, (v >>> 24) & 255]);
+  }
+  function be64(v) {
+    const out = new Uint8Array(8);
+    let n = BigInt(v);
+    for (let i = 7; i >= 0; i--) {
+      out[i] = Number(n & 255n);
+      n >>= 8n;
+    }
+    return out;
+  }
+  function u64le(b, o) {
+    return Number(BigInt(u32le(b, o)) | (BigInt(u32le(b, o + 4)) << 32n));
+  }
+
+  function cat(list) {
+    let n = 0;
+    for (const b of list) n += b.length;
+    const out = new Uint8Array(n);
+    let p = 0;
+    for (const b of list) {
+      out.set(b, p);
+      p += b.length;
+    }
+    return out;
+  }
+
+  // ---------- BLAKE3：只用来算钥匙校验值（输入固定 40 字节，一个 block） ----------
+  // pakgate 的校验值 = blake3(seed || "ng-check") 的前 16 字节。
+  // 这里实现的是「短消息单块」路径，足够覆盖 40 字节输入。
+  const B3_IV = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  const B3_PERM = [2, 6, 3, 10, 7, 0, 4, 13, 1, 11, 12, 5, 9, 14, 15, 8];
+  const B3_CHUNK_START = 1, B3_CHUNK_END = 2, B3_ROOT = 8;
+
+  const rotr = (x, n) => ((x >>> n) | (x << (32 - n))) >>> 0;
+
+  function b3g(s, a, b, c, d, mx, my) {
+    s[a] = (s[a] + s[b] + mx) | 0;
+    s[d] = rotr(s[d] ^ s[a], 16);
+    s[c] = (s[c] + s[d]) | 0;
+    s[b] = rotr(s[b] ^ s[c], 12);
+    s[a] = (s[a] + s[b] + my) | 0;
+    s[d] = rotr(s[d] ^ s[a], 8);
+    s[c] = (s[c] + s[d]) | 0;
+    s[b] = rotr(s[b] ^ s[c], 7);
+  }
+
+  function b3round(s, m) {
+    b3g(s, 0, 4, 8, 12, m[0], m[1]);
+    b3g(s, 1, 5, 9, 13, m[2], m[3]);
+    b3g(s, 2, 6, 10, 14, m[4], m[5]);
+    b3g(s, 3, 7, 11, 15, m[6], m[7]);
+    b3g(s, 0, 5, 10, 15, m[8], m[9]);
+    b3g(s, 1, 6, 11, 12, m[10], m[11]);
+    b3g(s, 2, 7, 8, 13, m[12], m[13]);
+    b3g(s, 3, 4, 9, 14, m[14], m[15]);
+  }
+
+  function b3compress(cv, blockWords, counter, blockLen, flags) {
+    const s = new Uint32Array(16);
+    s.set(cv.subarray(0, 8));
+    s[8] = B3_IV[0];
+    s[9] = B3_IV[1];
+    s[10] = B3_IV[2];
+    s[11] = B3_IV[3];
+    s[12] = counter >>> 0;
+    s[13] = Math.floor(counter / 4294967296) >>> 0;
+    s[14] = blockLen >>> 0;
+    s[15] = flags >>> 0;
+    let m = Uint32Array.from(blockWords);
+    for (let r = 0; r < 7; r++) {
+      b3round(s, m);
+      if (r < 6) {
+        const t = Uint32Array.from(m);
+        for (let i = 0; i < 16; i++) m[i] = t[B3_PERM[i]];
+      }
+    }
+    const out = new Uint32Array(16);
+    for (let i = 0; i < 8; i++) {
+      out[i] = s[i] ^ s[i + 8];
+      out[i + 8] = s[i + 8] ^ cv[i];
+    }
+    return out;
+  }
+
+  function blake3Short(input) {
+    const total = input.length;
+    if (total > 1024) throw new Error("blake3: 输入超过一个 chunk");
+    const nBlocks = Math.max(1, Math.ceil(total / 64));
+    let cv = B3_IV.slice();
+    let last = null;
+    for (let i = 0; i < nBlocks; i++) {
+      const start = i * 64;
+      const len = Math.min(64, total - start);
+      const m = new Uint32Array(16);
+      for (let j = 0; j < len; j++) m[j >> 2] |= input[start + j] << ((j & 3) * 8);
+      const isLast = i === nBlocks - 1;
+      let flags = (i === 0 ? B3_CHUNK_START : 0) | (isLast ? B3_CHUNK_END : 0);
+      if (isLast) last = { cv: cv.slice(), m, len, flags };
+      const out = b3compress(cv, m, 0, len, flags);
+      cv = out.slice(0, 8);
+    }
+    const o = b3compress(last.cv, last.m, 0, last.len, last.flags | B3_ROOT);
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 8; i++) {
+      bytes[i * 4] = o[i] & 255;
+      bytes[i * 4 + 1] = (o[i] >>> 8) & 255;
+      bytes[i * 4 + 2] = (o[i] >>> 16) & 255;
+      bytes[i * 4 + 3] = (o[i] >>> 24) & 255;
+    }
+    return bytes;
+  }
+
+  const CHECK_TAG = new Uint8Array([110, 103, 45, 99, 104, 101, 99, 107]); // "ng-check"
+
+  function checkOf(seed) {
+    const input = cat([seed, CHECK_TAG]);
+    return blake3Short(input).subarray(0, 16);
+  }
+
+  function sameBytes(a, b) {
+    if (a.length !== b.length) return false;
+    for (let i = 0; i < a.length; i++) if (a[i] !== b[i]) return false;
+    return true;
+  }
+
+  // ---------- CRC32：打包出来的 zip 用得上 ----------
+  const CRC_TABLE = (() => {
+    const t = new Uint32Array(256);
+    for (let i = 0; i < 256; i++) {
+      let c = i;
+      for (let k = 0; k < 8; k++) c = c & 1 ? (c >>> 1) ^ 0xedb88320 : c >>> 1;
+      t[i] = c >>> 0;
+    }
+    return t;
+  })();
+
+  function crc32(data, prev) {
+    let c = (prev === undefined ? 0 : prev) ^ 0xffffffff;
+    for (let i = 0; i < data.length; i++) c = CRC_TABLE[(c ^ data[i]) & 255] ^ (c >>> 8);
+    return (c ^ 0xffffffff) >>> 0;
+  }
+
+  // ---------- LZ4：块格式（lz4_flex::block） ----------
+  // hist 是上一块留下的 64KB 历史（LZ4 帧允许跨块引用；分块模式用不到）。
+  function lz4DecodeBlock(src, sPos, sEnd, hist, histLen, out, outEnd) {
+    let d = 0;
+    while (sPos < sEnd) {
+      const token = src[sPos++];
+      let lit = token >>> 4;
+      if (lit === 15) {
+        let b;
+        do {
+          if (sPos >= sEnd) throw new Error("LZ4 字面量长度被截断");
+          b = src[sPos++];
+          lit += b;
+        } while (b === 255);
+      }
+      if (sPos + lit > sEnd) throw new Error("LZ4 字面量越界");
+      if (d + lit > outEnd) throw new Error("LZ4 输出越界");
+      out.set(src.subarray(sPos, sPos + lit), d);
+      sPos += lit;
+      d += lit;
+      if (sPos >= sEnd) break;
+
+      if (sPos + 2 > sEnd) throw new Error("LZ4 偏移被截断");
+      const off = src[sPos] | (src[sPos + 1] << 8);
+      sPos += 2;
+      let ml = token & 15;
+      if (ml === 15) {
+        let b;
+        do {
+          if (sPos >= sEnd) throw new Error("LZ4 匹配长度被截断");
+          b = src[sPos++];
+          ml += b;
+        } while (b === 255);
+      }
+      ml += 4;
+      if (off === 0) throw new Error("LZ4 偏移为 0");
+      if (d + ml > outEnd) throw new Error("LZ4 匹配越界");
+
+      let from = d - off;
+      if (from >= 0) {
+        if (off >= ml) {
+          out.copyWithin(d, from, from + ml);
+          d += ml;
+        } else {
+          // 段内自引用（重复模式），只能逐个字节往前推
+          for (let i = 0; i < ml; i++) out[d++] = out[from + i];
+        }
+      } else {
+        const need = -from;
+        if (need > histLen) throw new Error("LZ4 引用了不存在历史");
+        for (let i = 0; i < ml; i++) {
+          const idx = from + i;
+          out[d + i] = idx >= 0 ? out[idx] : hist[histLen + idx];
+        }
+        d += ml;
+      }
+    }
+    return d;
+  }
+
+  // 把一块解到定长缓冲区（分块模式知道原始长度）
+  function lz4DetectMaxBlock(bd) {
+    const code = (bd >> 4) & 7;
+    switch (code) {
+      case 4: return 64 * 1024;
+      case 5: return 256 * 1024;
+      case 6: return 1024 * 1024;
+      case 7: return 4 * 1024 * 1024;
+      default: throw new Error("LZ4 帧的块大小非法");
+    }
+  }
+  // ---------- 顺序读取 + 按需解密 ----------
+  async function readSlice(file, start, end) {
+    const ab = await file.slice(start, end).arrayBuffer();
+    return new Uint8Array(ab);
+  }
+
+  class RawSource {
+    // 按 4MB 对齐地读数据段，加密时一块一个 AES-CTR 密钥流（IV = 块序号）。
+    // 一块必须整块解，计数器才对得上，所以解完先放缓冲区，再按调用方要的量切片发。
+    constructor(file, start, len, crypt) {
+      this.file = file;
+      this.start = start;
+      this.len = len;
+      this.crypt = crypt || null;
+      this.pos = 0;
+      this.buf = null;
+      this.bufPos = 0;
+    }
+
+    async pull(max) {
+      if (this.buf && this.bufPos < this.buf.length) {
+        const n = Math.min(max, this.buf.length - this.bufPos);
+        const out = this.buf.subarray(this.bufPos, this.bufPos + n);
+        this.bufPos += n;
+        return out;
+      }
+      if (this.pos >= this.len) return null;
+
+      let n;
+      if (this.crypt) {
+        n = Math.min(this.crypt.block - (this.pos % this.crypt.block), this.len - this.pos);
+      } else {
+        n = Math.min(Math.max(max, 1 << 20), this.len - this.pos);
+      }
+      const base = this.pos;
+      const chunk = await readSlice(this.file, this.start + base, this.start + base + n);
+      this.pos += chunk.length;
+
+      if (!this.crypt) return chunk;
+
+      const iv = new Uint8Array(16);
+      iv.set(be64(Math.floor(base / this.crypt.block)), 0);
+      const plain = await crypto.subtle.decrypt(
+        { name: "AES-CTR", counter: iv, length: 128 },
+        this.crypt.key,
+        chunk
+      );
+      this.buf = new Uint8Array(plain);
+      this.bufPos = 0;
+      const take = Math.min(max, this.buf.length);
+      const out = this.buf.subarray(0, take);
+      this.bufPos = take;
+      return out;
+    }
+  }
+
+  class ByteReader {
+    constructor(source) {
+      this.source = source;
+      this.chunks = [];
+      this.len = 0;
+      this.eof = false;
+      this.consumed = 0;
+    }
+
+    async fill(n) {
+      while (this.len < n && !this.eof) {
+        const c = await this.source.pull(Math.max(n - this.len, 1 << 20));
+        if (!c || c.length === 0) {
+          this.eof = true;
+          break;
+        }
+        this.chunks.push(c);
+        this.len += c.length;
+      }
+    }
+
+    _take(n) {
+      const head = this.chunks[0];
+      const out = head.subarray(0, n);
+      if (head.length === n) this.chunks.shift();
+      else this.chunks[0] = head.subarray(n);
+      this.len -= n;
+      this.consumed += n;
+      return out;
+    }
+
+    async readExact(n, allowEof) {
+      if (n === 0) return new Uint8Array(0);
+      await this.fill(n);
+      if (this.len < n) {
+        if (allowEof && this.len === 0) return null;
+        throw new Error("包被截断了，可能下载不完整");
+      }
+      if (this.chunks[0].length >= n) return this._take(n);
+      const all = this.chunks.length === 1 ? this.chunks[0] : cat(this.chunks);
+      const out = all.slice(0, n);
+      const rest = all.subarray(n);
+      this.chunks = rest.length ? [rest] : [];
+      this.len = rest.length;
+      this.consumed += n;
+      return out;
+    }
+
+    async readSome(max) {
+      await this.fill(1);
+      if (this.len === 0) return null;
+      return this._take(Math.min(max, this.len));
+    }
+
+    async peek(n) {
+      await this.fill(n);
+      if (this.len < n) return null;
+      if (this.chunks[0].length >= n) return this.chunks[0].subarray(0, n);
+      return cat(this.chunks).subarray(0, n);
+    }
+
+    async skip(n) {
+      let left = n;
+      while (left > 0) {
+        const piece = Math.min(left, 1 << 20);
+        await this.readExact(piece);
+        left -= piece;
+      }
+    }
+  }
+
+  // ---------- 分块容器：[clen u32][plen u32][data] ----------
+  class ChunkSource {
+    constructor(reader, zstd) {
+      this.reader = reader;
+      this.zstd = zstd;
+      this.plain = null;
+      this.pos = 0;
+    }
+
+    async nextChunk() {
+      const hdr = await this.reader.readExact(8, true);
+      if (!hdr) return false;
+      const clen = u32(hdr, 0);
+      const plen = u32(hdr, 4);
+      if (plen > 256 * 1024 * 1024) throw new Error("分块长度异常，包可能坏了");
+      const n = clen === 0 ? plen : clen;
+      const payload = n ? await this.reader.readExact(n) : new Uint8Array(0);
+      if (clen === 0) {
+        this.plain = payload;
+      } else if (this.zstd) {
+        if (typeof fzstd === "undefined" || !fzstd.decompress) throw new Error("zstd 解码器没加载");
+        const out = fzstd.decompress(payload);
+        if (out.length !== plen) throw new Error("zstd 分块长度对不上");
+        this.plain = out;
+      } else {
+        const out = new Uint8Array(plen);
+        const got = lz4DecodeBlock(payload, 0, payload.length, null, 0, out, plen);
+        if (got !== plen) throw new Error("LZ4 分块长度对不上");
+        this.plain = out;
+      }
+      this.pos = 0;
+      return true;
+    }
+
+    async pull(max) {
+      while (!this.plain || this.pos >= this.plain.length) {
+        if (!(await this.nextChunk())) return null;
+      }
+      const out = this.plain.subarray(this.pos, this.pos + Math.min(max, this.plain.length - this.pos));
+      this.pos += out.length;
+      return out;
+    }
+  }
+
+  // ---------- LZ4 帧（普通 --lz4 模式） ----------
+  class FrameSource {
+    constructor(reader) {
+      this.reader = reader;
+      this.started = false;
+      this.hist = new Uint8Array(1 << 16);
+      this.histLen = 0;
+      this.block = null;
+      this.pos = 0;
+      this.maxBlock = 4 << 20;
+      this.blockChecksum = false;
+      this.contentChecksum = false;
+    }
+
+    async start() {
+      const magic = await this.reader.readExact(4, true);
+      if (!magic) throw new Error("压缩流是空的");
+      if (u32le(magic, 0) !== 0x184d2204) throw new Error("不是 LZ4 帧格式");
+      const desc = await this.reader.readExact(2);
+      const flg = desc[0];
+      const bd = desc[1];
+      if ((flg >> 6) !== 1) throw new Error("LZ4 帧版本不支持");
+      this.blockChecksum = ((flg >> 4) & 1) === 1;
+      this.contentChecksum = ((flg >> 2) & 1) === 1;
+      const hasSize = ((flg >> 3) & 1) === 1;
+      const hasDict = (flg & 1) === 1;
+      this.maxBlock = this.blockMax(bd);
+      await this.reader.skip((hasSize ? 8 : 0) + (hasDict ? 4 : 0) + 1);
+      this.started = true;
+    }
+
+    blockMax(bd) {
+      try {
+        return lz4DetectMaxBlock(bd);
+      } catch (e) {
+        return 4 << 20;
+      }
+    }
+
+    async pull(max) {
+      if (!this.started) await this.start();
+      while (!this.block || this.pos >= this.block.length) {
+        if (!(await this.nextBlock())) return null;
+      }
+      const out = this.block.subarray(this.pos, this.pos + Math.min(max, this.block.length - this.pos));
+      this.pos += out.length;
+      return out;
+    }
+
+    async nextBlock() {
+      const sz = await this.reader.readExact(4, true);
+      if (!sz) throw new Error("LZ4 帧缺少结束标记");
+      const raw = u32le(sz, 0);
+      if (raw === 0) {
+        if (this.contentChecksum) await this.reader.skip(4);
+        return false;
+      }
+      const rawBlock = (raw & 0x80000000) !== 0;
+      const len = raw & 0x7fffffff;
+      const data = await this.reader.readExact(len);
+      let out;
+      if (rawBlock) {
+        out = data;
+      } else {
+        const buf = new Uint8Array(this.maxBlock);
+        const got = lz4DecodeBlock(data, 0, data.length, this.hist, this.histLen, buf, this.maxBlock);
+        out = buf.subarray(0, got);
+      }
+      if (this.blockChecksum) await this.reader.skip(4);
+      this.block = out;
+      this.pos = 0;
+      this.pushHistory(out);
+      return true;
+    }
+
+    pushHistory(block) {
+      const cap = 1 << 16;
+      if (block.length >= cap) {
+        this.hist.set(block.subarray(block.length - cap));
+        this.histLen = cap;
+      } else {
+        const keep = Math.min(this.histLen, cap - block.length);
+        this.hist.copyWithin(0, this.histLen - keep, this.histLen);
+        this.hist.set(block, keep);
+        this.histLen = keep + block.length;
+      }
+    }
+  }
+  // ---------- 输出 zip（store 模式：不压缩，只保留结构） ----------
+  function cleanName(p) {
+    const out = [];
+    for (const seg of String(p).replace(/\\/g, "/").split("/")) {
+      if (!seg || seg === "." || seg === "..") continue;
+      out.push(seg);
+    }
+    return out.join("/");
+  }
+
+  const te = new TextEncoder();
+
+  class ZipWriter {
+    constructor() {
+      this.parts = [];
+      this.size = 0;
+      this.central = [];
+      this.names = new Set();
+      const d = new Date();
+      this.time = ((d.getHours() << 11) | (d.getMinutes() << 5) | (d.getSeconds() >> 1)) & 0xffff;
+      this.date = (((d.getFullYear() - 1980) << 9) | ((d.getMonth() + 1) << 5) | d.getDate()) & 0xffff;
+    }
+
+    push(u8) {
+      this.parts.push(u8);
+      this.size += u8.length;
+      if (this.size >= 0xffffffff) throw new Error("解出来的内容超过 4GB，浏览器打不了这么大的 zip");
+    }
+
+    ensureParents(name) {
+      const segs = name.split("/");
+      segs.pop();
+      let cur = "";
+      for (const s of segs) {
+        cur = cur ? cur + "/" + s : s;
+        if (!this.names.has(cur + "/")) this.addDir(cur);
+      }
+    }
+
+    addDir(name) {
+      const n = cleanName(name);
+      if (!n) return;
+      this.addDirRaw(n + "/");
+    }
+
+    addDirRaw(n) {
+      if (this.names.has(n)) return;
+      this.names.add(n);
+      const nb = te.encode(n);
+      const offset = this.size;
+      this.push(cat([
+        le32(0x04034b50), le16(20), le16(0x0800), le16(0), le16(this.time), le16(this.date),
+        le32(0), le32(0), le32(0), le16(nb.length), le16(0), nb,
+      ]));
+      this.central.push({ n, nb, crc: 0, size: 0, offset, dir: true });
+    }
+
+    addFile(name, data, crc) {
+      let n = cleanName(name);
+      if (!n) n = "unnamed";
+      if (this.names.has(n)) {
+        let i = 2;
+        const dot = n.lastIndexOf(".");
+        const stem = dot > 0 ? n.slice(0, dot) : n;
+        const ext = dot > 0 ? n.slice(dot) : "";
+        while (this.names.has(stem + " (" + i + ")" + ext)) i++;
+        n = stem + " (" + i + ")" + ext;
+      }
+      this.ensureParents(n);
+      this.names.add(n);
+      const nb = te.encode(n);
+      const offset = this.size;
+      this.push(cat([
+        le32(0x04034b50), le16(20), le16(0x0800), le16(0), le16(this.time), le16(this.date),
+        le32(crc), le32(data.length), le32(data.length), le16(nb.length), le16(0), nb,
+      ]));
+      this.push(data);
+      this.central.push({ n, nb, crc, size: data.length, offset, dir: false });
+    }
+
+    build() {
+      const cdStart = this.size;
+      for (const e of this.central) {
+        this.push(cat([
+          le32(0x02014b50), le16(20), le16(20), le16(0x0800), le16(0), le16(this.time), le16(this.date),
+          le32(e.crc), le32(e.size), le32(e.size),
+          le16(e.nb.length), le16(0), le16(0), le16(0), le16(0),
+          le32(e.dir ? 0x41ed0010 : 0x81a40000), le32(e.offset), e.nb,
+        ]));
+      }
+      const cdSize = this.size - cdStart;
+      this.push(cat([
+        le32(0x06054b50), le16(0), le16(0), le16(this.central.length), le16(this.central.length),
+        le32(cdSize), le32(cdStart), le16(0),
+      ]));
+      return this.parts;
+    }
+  }
+
+  // ---------- 归档镜像 NGARCH01 ----------
+  async function readArchiveHeader(reader) {
+    const magic = await reader.readExact(8);
+    if (ascii(magic, 0, 8) !== ARCHIVE_MAGIC) throw new Error("不是 pakgate 归档");
+    const count = u64(await reader.readExact(8), 0);
+    if (count > 5000000) throw new Error("归档条目太多，包可能坏了");
+    const dec = new TextDecoder("utf-8", { fatal: true });
+    const entries = [];
+    let total = 0;
+    for (let i = 0; i < count; i++) {
+      const kind = await reader.readExact(1);
+      const nameLen = u16(await reader.readExact(2), 0);
+      const raw = nameLen ? await reader.readExact(nameLen) : new Uint8Array(0);
+      let name;
+      try {
+        name = dec.decode(raw);
+      } catch (e) {
+        throw new Error("归档里有文件名不是 UTF-8，包可能坏了");
+      }
+      const size = u64(await reader.readExact(8), 0);
+      const dir = kind[0] === 0;
+      entries.push({ dir, name, size });
+      if (!dir) total += size;
+    }
+    return { entries, total };
+  }
+
+  async function readAll(reader, limit, onProgress) {
+    const chunks = [];
+    let total = 0;
+    for (;;) {
+      const c = await reader.readSome(1 << 20);
+      if (!c) break;
+      chunks.push(c);
+      total += c.length;
+      if (total > limit) throw new Error("解出来的内容太大，浏览器内存扛不住");
+      if (onProgress) onProgress(total);
+    }
+    if (chunks.length === 0) return new Uint8Array(0);
+    return chunks.length === 1 ? chunks[0] : cat(chunks);
+  }
+
+  const MAX_OUTPUT = 2.2 * 1024 * 1024 * 1024;
+  // ---------- 包尾注 ----------
+  async function readFooter(file) {
+    if (!file || file.size < 64) return null;
+    const tail = await readSlice(file, file.size - 64, file.size);
+    if (ascii(tail, 56, 8) !== SFX_MAGIC) return null;
+    const offset = u64(tail, 0);
+    const len = u64(tail, 8);
+    if (offset + len + 64 !== file.size) return null;
+    const flags = u32(tail, 16);
+    return {
+      offset,
+      len,
+      locked: !!(flags & F_LOCKED),
+      lz4: !!(flags & F_LZ4),
+      password: !!(flags & F_PASSWORD),
+      chunked: !!(flags & F_CHUNKED),
+      zstd: !!(flags & F_ZSTD),
+      iter: u32(tail, 20),
+      salt: tail.slice(24, 40),
+      check: tail.slice(40, 56),
+    };
+  }
+
+  // 上锁的包有两种：带尾注的（.negdata / 自解压）和光秃秃的 .engine（信息全在钥匙里）
+  function infoFromKey(key, file) {
+    return {
+      offset: 0,
+      len: file.size,
+      locked: true,
+      lz4: key.lz4,
+      chunked: key.chunked,
+      zstd: key.zstd,
+      password: key.password,
+      iter: key.iter,
+      salt: key.salt,
+      check: key.check,
+      fromKey: true,
+    };
+  }
+
+  // 一次可能选了包、钥匙、启动器好几样：挑出真正能解的包，钥匙顺手带上
+  async function openPackage(files, keyFile) {
+    const candidates = Array.from(files).filter((f) => f !== keyFile);
+    let footerHit = null;
+    let sawLauncher = false;
+    for (const f of candidates) {
+      const info = await readFooter(f);
+      if (!info) {
+        if (/\.exe$/i.test(f.name || "")) sawLauncher = true;
+        continue;
+      }
+      const hit = { file: f, info };
+      if (/\.negdata$/i.test(f.name || "")) {
+        footerHit = hit;
+        break;
+      }
+      if (!footerHit) footerHit = hit;
+    }
+    if (footerHit) {
+      footerHit.key = footerHit.info.locked ? keyFile || null : null;
+      return footerHit;
+    }
+
+    if (keyFile) {
+      const key = parseKey(await readWhole(keyFile));
+      for (const f of candidates) {
+        if (f.size === key.size) {
+          return { file: f, info: infoFromKey(key, f), key: keyFile, keyObj: key };
+        }
+      }
+      throw new Error("钥匙和这个文件不是一对（长度对不上）");
+    }
+    if (sawLauncher) {
+      throw new Error("这个 exe 只是启动器，真正的数据在同名的 .negdata 里，把它一起选上");
+    }
+    throw new Error(
+      "认不出这是 pakgate 的包。上锁的 .engine 要配上同名的 .neg 钥匙；大包拆出来的启动器要配上 .negdata；普通 zip / 7z / rar 请用解压软件打开。"
+    );
+  }
+
+  async function findKeyFile(files) {
+    for (const f of files) {
+      if (/\.neg$/i.test(f.name || "")) return f;
+      if (f.size === KEY_SIZE) {
+        try {
+          const head = await readSlice(f, 0, 8);
+          if (ascii(head, 0, 8) === KEY_MAGIC) return f;
+        } catch (e) {
+          /* 读不了就跳过 */
+        }
+      }
+    }
+    return null;
+  }
+
+  function describe(info) {
+    const comp = info.zstd ? "zstd 分块" : info.lz4 ? (info.chunked ? "极速 LZ4" : "LZ4") : "不压缩";
+    return {
+      comp,
+      locked: info.locked,
+      password: info.password,
+      dataSize: info.len,
+    };
+  }
+
+  // ---------- 钥匙 ----------
+  function parseKey(bytes) {
+    if (bytes.length !== KEY_SIZE) throw new Error("钥匙文件应该是 1024 字节，这个不对");
+    if (ascii(bytes, 0, 8) !== KEY_MAGIC) throw new Error("这不是 pakgate 的钥匙（缺 NEGENT04）");
+    const version = u32(bytes, 8);
+    if (version !== 4) throw new Error("钥匙格式版本 " + version + " 不支持");
+    const flags = u32(bytes, 12);
+    const known = K_PASSWORD | K_DIR | K_LZ4 | K_CHUNKED | K_ZSTD;
+    if (flags & ~known) throw new Error("钥匙里有不认识的标记，版本可能太新");
+    const blockSize = u32(bytes, 16);
+    if (blockSize < 4096 || blockSize > 256 * 1024 * 1024 || blockSize % 4096 !== 0) {
+      throw new Error("钥匙里的块大小不对");
+    }
+    const iter = u32(bytes, 28);
+    if (flags & K_PASSWORD && (iter === 0 || iter > 10000000)) throw new Error("钥匙里的迭代次数不对");
+    return {
+      flags,
+      blockSize,
+      size: u64(bytes, 20),
+      iter,
+      salt: bytes.slice(32, 48),
+      check: bytes.slice(48, 64),
+      seed: bytes.slice(64, 96),
+      digest: bytes.slice(96, 128),
+      plainSize: u64(bytes, 128),
+      password: !!(flags & K_PASSWORD),
+      dir: !!(flags & K_DIR),
+      lz4: !!(flags & K_LZ4),
+      chunked: !!(flags & K_CHUNKED),
+      zstd: !!(flags & K_ZSTD),
+    };
+  }
+
+  async function deriveSeed(password, salt, iter) {
+    if (!password) throw new Error("这个包有密码，请填上");
+    const base = await crypto.subtle.importKey("raw", te.encode(password), "PBKDF2", false, ["deriveBits"]);
+    const bits = await crypto.subtle.deriveBits(
+      { name: "PBKDF2", salt, iterations: iter, hash: "SHA-256" },
+      base,
+      256
+    );
+    return new Uint8Array(bits);
+  }
+
+  async function seedFromKey(key, password) {
+    if (key.password) {
+      const seed = await deriveSeed(password, key.salt, key.iter);
+      if (!sameBytes(checkOf(seed), key.check)) throw new Error("密码不对，钥匙打不开");
+      return seed;
+    }
+    if (!sameBytes(checkOf(key.seed), key.check)) throw new Error("钥匙文件损坏了");
+    return key.seed;
+  }
+
+  async function seedFromPassword(password, salt, iter, check) {
+    const seed = await deriveSeed(password, salt, iter);
+    if (!sameBytes(checkOf(seed), check)) throw new Error("密码不对");
+    return seed;
+  }
+
+  function readWhole(file) {
+    if (file.arrayBuffer) return file.arrayBuffer().then((b) => new Uint8Array(b));
+    return new Promise((res, rej) => {
+      const fr = new FileReader();
+      fr.onload = () => res(new Uint8Array(fr.result));
+      fr.onerror = () => rej(new Error("读不了这个文件"));
+      fr.readAsArrayBuffer(file);
+    });
+  }
+
+  function baseName(name) {
+    const s = String(name || "").replace(/^.*[\\/]/, "");
+    return s.replace(/\.(negdata|exe|engine|neg)$/i, "") || "pakgate";
+  }
+
+  // ---------- 主流程 ----------
+  async function unpack(opts) {
+    const { file, info, keyFile, password, onProgress } = opts;
+    const t0 = Date.now();
+    const emit = (p) => {
+      if (onProgress) onProgress(p);
+    };
+
+    let key = null;
+    let seed = null;
+    if (info.locked) {
+      if (!keyFile) throw new Error("这个包是上锁的，要配上 1KB 的钥匙文件（.neg）");
+      emit({ phase: "note", message: "正在读钥匙…" });
+      key = parseKey(await readWhole(keyFile));
+      if (key.size !== info.len) throw new Error("钥匙和这个包不是一对（数据长度对不上）");
+      if (key.password) emit({ phase: "note", message: "正在用密码派生密钥…" });
+      seed = await seedFromKey(key, password);
+    } else if (info.password) {
+      emit({ phase: "note", message: "正在用密码派生密钥…" });
+      seed = await seedFromPassword(password, info.salt, info.iter, info.check);
+    }
+
+    let crypt = null;
+    if (seed) {
+      const ck = await crypto.subtle.importKey("raw", seed, { name: "AES-CTR" }, false, ["decrypt"]);
+      crypt = { key: ck, block: key ? key.blockSize : DEFAULT_BLOCK };
+    }
+
+    emit({ phase: "note", message: "正在解密…" });
+    const raw = new RawSource(file, info.offset, info.len, crypt);
+    let reader;
+    if (info.zstd || (info.lz4 && info.chunked)) {
+      reader = new ByteReader(new ChunkSource(new ByteReader(raw), info.zstd));
+    } else if (info.lz4) {
+      reader = new ByteReader(new FrameSource(new ByteReader(raw)));
+    } else {
+      reader = new ByteReader(raw);
+    }
+
+    const head = await reader.peek(8);
+    if (!head) throw new Error(info.locked ? "钥匙不对：解出来是空的" : "包是空的");
+    const isArchive = ascii(head, 0, 8) === ARCHIVE_MAGIC;
+    // 钥匙里记着门里装的是文件夹还是单文件，对不上就是拿错钥匙了
+    if (key && key.dir && !isArchive) throw new Error("钥匙和这个包不是一对（解出来不是归档）");
+    if (key && !key.dir && isArchive) throw new Error("钥匙和这个包不是一对（这是单文件，不该有归档头）");
+
+    const zip = new ZipWriter();
+    let fileCount = 0;
+    let dirCount = 0;
+    let plainTotal = 0;
+    let listed = [];
+    let outParts;
+    let outName;
+
+    if (isArchive) {
+      const { entries, total } = await readArchiveHeader(reader);
+      const headerBytes = reader.consumed;
+      plainTotal = headerBytes + total;
+      if (key && key.plainSize !== plainTotal) {
+        throw new Error("钥匙记录的明文长度和包里的目录对不上，包可能损坏");
+      }
+      for (const e of entries) {
+        if (e.dir) {
+          zip.addDir(e.name);
+          dirCount++;
+        }
+      }
+      for (const e of entries) {
+        if (e.dir) continue;
+        const data = await reader.readExact(e.size);
+        zip.addFile(e.name, data, crc32(data));
+        fileCount++;
+        listed.push({ name: e.name, size: data.length });
+        emit({ phase: "read", done: reader.consumed, total: plainTotal });
+      }
+      if (reader.consumed !== plainTotal) throw new Error("包被截断了，可能下载不完整");
+      if (key && reader.consumed !== key.plainSize) throw new Error("解出来的长度和钥匙对不上");
+      outParts = zip.build();
+      outName = baseName(file.name) + ".zip";
+    } else {
+      // 上锁的单文件包：包里只有内容，名字没存
+      plainTotal = key ? key.plainSize : info.len;
+      const data = await readAll(reader, MAX_OUTPUT, (n) =>
+        emit({ phase: "read", done: n, total: plainTotal || n })
+      );
+      if (key && data.length !== key.plainSize) throw new Error("解出来的长度和钥匙对不上，包可能损坏");
+      outParts = [data];
+      outName = baseName(file.name);
+      fileCount = 1;
+      dirCount = 0;
+      listed = [{ name: outName, size: data.length }];
+      emit({ phase: "read", done: data.length, total: data.length });
+    }
+
+    return {
+      kind: isArchive ? "archive" : "file",
+      name: outName,
+      parts: outParts,
+      size: outParts.reduce((n, p) => n + p.length, 0),
+      files: fileCount,
+      dirs: dirCount,
+      listed,
+      plainTotal,
+      elapsed: Date.now() - t0,
+    };
+  }
+  return {
+    SFX_MAGIC, KEY_MAGIC, ARCHIVE_MAGIC, DEFAULT_BLOCK, MAX_OUTPUT,
+    u16, u32, u32le, u64, u64le, ascii, be16, be32, be64, le32, cat,
+    blake3Short, checkOf, sameBytes, crc32,
+    lz4DecodeBlock, lz4DetectMaxBlock, cleanName, ZipWriter,
+    readFooter, openPackage, findKeyFile, infoFromKey, describe, parseKey,
+    readWhole, deriveSeed, seedFromKey, seedFromPassword, baseName, unpack,
+    RawSource, ByteReader, ChunkSource, FrameSource, readArchiveHeader, readAll,
+  };
+})();
+/* ==PAKGATE-CORE-END== */
+</script>
+<script>
+(() => {
+  "use strict";
+  const $ = (id) => document.getElementById(id);
+  const el = {
+    pkg: $("pkgInput"),
+    dropTitle: $("dropTitle"),
+    dropHint: $("dropHint"),
+    infoCard: $("infoCard"),
+    infoName: $("infoName"),
+    infoSize: $("infoSize"),
+    infoKind: $("infoKind"),
+    infoComp: $("infoComp"),
+    infoProt: $("infoProt"),
+    keyField: $("keyField"),
+    keyPick: $("keyPick"),
+    keyInput: $("keyInput"),
+    keyName: $("keyName"),
+    pwField: $("pwField"),
+    pw: $("pwInput"),
+    unpackBtn: $("unpackBtn"),
+    preStatus: $("preStatus"),
+    runCard: $("runCard"),
+    bar: $("bar"),
+    runStatus: $("runStatus"),
+    doneCard: $("doneCard"),
+    doneKind: $("doneKind"),
+    doneFiles: $("doneFiles"),
+    doneSize: $("doneSize"),
+    doneTime: $("doneTime"),
+    nameField: $("nameField"),
+    outName: $("outName"),
+    saveBtn: $("saveBtn"),
+    doneTip: $("doneTip"),
+    againBtn: $("againBtn"),
+    errCard: $("errCard"),
+    errText: $("errText"),
+    errReset: $("errReset"),
+  };
+
+  const st = { pkg: null, info: null, key: null, keyInfo: null, result: null, url: null, busy: false };
+
+  function human(n) {
+    const units = ["B", "KB", "MB", "GB", "TB"];
+    let v = n;
+    let i = 0;
+    while (v >= 1024 && i < units.length - 1) {
+      v /= 1024;
+      i++;
+    }
+    return (i === 0 ? String(v) : v.toFixed(v >= 100 ? 0 : 1)) + " " + units[i];
+  }
+
+  function tag(text, kind) {
+    return '<span class="tag ' + kind + '">' + text + "</span>";
+  }
+
+  function hideErr() {
+    el.errCard.hidden = true;
+  }
+
+  function fail(msg) {
+    el.errCard.hidden = false;
+    el.errText.textContent = msg;
+    el.runCard.hidden = true;
+    el.doneCard.hidden = true;
+    st.busy = false;
+    el.unpackBtn.disabled = false;
+  }
+
+  function reset(hard) {
+    if (st.url) {
+      URL.revokeObjectURL(st.url);
+      st.url = null;
+    }
+    st.pkg = null;
+    st.info = null;
+    st.result = null;
+    st.busy = false;
+    el.infoCard.hidden = true;
+    el.runCard.hidden = true;
+    el.doneCard.hidden = true;
+    el.errCard.hidden = true;
+    el.keyField.hidden = true;
+    el.pwField.hidden = true;
+    el.keyName.textContent = "还没有选";
+    el.keyInput.value = "";
+    el.pw.value = "";
+    el.outName.value = "";
+    el.preStatus.textContent = "";
+    el.preStatus.className = "status";
+    el.bar.style.width = "0%";
+    el.dropTitle.textContent = "选择要打开的包";
+    el.dropHint.textContent = "点这里选文件，或把包拖进来（.exe / .negdata / .engine）";
+    el.unpackBtn.disabled = true;
+    if (hard !== false) el.pkg.value = "";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function ready() {
+    if (!st.pkg || !st.info || st.busy) return false;
+    if (st.info.locked && !st.key) return false;
+    if (st.info.locked && st.keyInfo && st.keyInfo.size !== st.info.len) return false;
+    if (st.info.password && !el.pw.value) return false;
+    return true;
+  }
+
+  function refresh() {
+    const info = st.info;
+    el.unpackBtn.disabled = !ready();
+    if (!info) return;
+    // 钥匙已经拿在手上时，它自己会说要不要密码
+    const needsPw = info.locked ? (st.keyInfo ? st.keyInfo.password : true) : info.password;
+    el.pwField.hidden = !needsPw;
+    el.pw.placeholder =
+      st.keyInfo && st.keyInfo.password ? "输入密码" : info.password ? "输入密码" : "如果钥匙设过密码就填上";
+    let msg = "";
+    let cls = "status";
+    if (info.locked && !st.key) {
+      msg = "这个包上锁了，先选 1KB 的钥匙文件。";
+    } else if (info.locked && st.keyInfo && st.keyInfo.size !== info.len) {
+      msg = "这把钥匙和包对不上（长度不一样），换一把试试。";
+    } else if (info.password && !el.pw.value) {
+      msg = "这个包有密码，填上再开始。";
+    } else {
+      msg = "都齐了，点「开始解包」。";
+      cls = "status ok";
+    }
+    el.preStatus.textContent = msg;
+    el.preStatus.className = cls;
+
+    const prot = info.locked
+      ? st.key ? tag("上锁 · 已有钥匙", "ok") : tag("上锁 · 缺钥匙", "warn")
+      : info.password ? tag("设了密码", "warn") : tag("无需密码", "ok");
+    el.infoProt.innerHTML = prot;
+    const keyNote = st.keyInfo && st.keyInfo.password ? "（要密码）" : "";
+    el.keyName.textContent = st.key ? st.key.name + keyNote : "还没有选";
+    el.keyName.className = "status" + (st.key ? " ok" : "");
+  }
+
+  function kindText() {
+    const info = st.info;
+    const name = st.pkg ? st.pkg.name : "";
+    if (info.locked) return "上锁的数据文件";
+    if (/\.negdata$/i.test(name)) return "大包拆分数据";
+    if (/\.exe$/i.test(name)) return "自解压门（双击即开那种）";
+    return "pakgate 包";
+  }
+
+  async function loadKey(file) {
+    st.key = file || null;
+    st.keyInfo = null;
+    if (file) {
+      try {
+        st.keyInfo = PG.parseKey(await PG.readWhole(file));
+      } catch (e) {
+        st.key = null;
+        fail(e.message || String(e));
+        el.infoCard.hidden = false;
+        return;
+      }
+    }
+    refresh();
+  }
+
+  async function inspect(files) {
+    if (!files || !files.length) return;
+    reset(false);
+    const all = Array.from(files);
+    try {
+      const keyFile = await PG.findKeyFile(all);
+      const hit = await PG.openPackage(all, keyFile);
+      st.pkg = hit.file;
+      st.info = hit.info;
+      st.key = hit.key || null;
+      st.keyInfo = hit.keyObj || null;
+      if (st.key && !st.keyInfo) {
+        try {
+          st.keyInfo = PG.parseKey(await PG.readWhole(st.key));
+        } catch (e) {
+          st.key = null;
+          st.keyInfo = null;
+        }
+      }
+      el.dropTitle.textContent = "已选中：" + hit.file.name;
+      el.dropHint.textContent = "想换一个？再点这里重新选";
+      el.infoCard.hidden = false;
+      el.infoName.textContent = hit.file.name;
+      el.infoSize.textContent = human(hit.file.size);
+      el.infoKind.textContent = kindText();
+      el.infoComp.textContent = PG.describe(hit.info).comp;
+      el.keyField.hidden = !hit.info.locked;
+      el.pwField.hidden = !(hit.info.locked || hit.info.password);
+      el.pw.placeholder = hit.info.locked ? "如果钥匙设过密码就填上" : "输入密码";
+      refresh();
+    } catch (e) {
+      st.pkg = null;
+      st.info = null;
+      fail(e.message || String(e));
+    }
+  }
+
+  async function start() {
+    if (!st.pkg || st.busy) return;
+    st.busy = true;
+    hideErr();
+    el.unpackBtn.disabled = true;
+    el.infoCard.hidden = true;
+    el.runCard.hidden = false;
+    el.doneCard.hidden = true;
+    el.bar.style.width = "0%";
+    el.runStatus.textContent = "准备中…";
+
+    const t0 = Date.now();
+    try {
+      const res = await PG.unpack({
+        file: st.pkg,
+        info: st.info,
+        keyFile: st.key,
+        password: el.pw.value,
+        onProgress: (p) => {
+          if (p.phase === "note") {
+            el.runStatus.textContent = p.message;
+            return;
+          }
+          if (p.phase === "read") {
+            const pct = p.total ? Math.min(100, Math.floor((p.done / p.total) * 100)) : 0;
+            el.bar.style.width = pct + "%";
+            el.runStatus.textContent =
+              "正在解包 " + pct + "% · " + human(p.done) + " / " + human(p.total);
+          }
+        },
+      });
+      st.result = res;
+      showDone(res, Date.now() - t0);
+    } catch (e) {
+      fail(e && e.message ? e.message : String(e));
+      el.infoCard.hidden = false;
+    } finally {
+      st.busy = false;
+      el.unpackBtn.disabled = !ready();
+    }
+  }
+
+  function showDone(res, wall) {
+    el.runCard.hidden = true;
+    el.doneCard.hidden = false;
+    el.bar.style.width = "100%";
+    el.doneKind.textContent = res.kind === "archive" ? "文件夹归档 → zip" : "单文件";
+    el.doneFiles.textContent =
+      res.kind === "archive" ? res.files + " 个文件 / " + res.dirs + " 个目录" : "1 个文件";
+    el.doneSize.textContent = human(res.size);
+    const ms = Math.max(wall, res.elapsed);
+    el.doneTime.textContent = (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " 秒";
+    el.outName.value = res.name;
+    el.saveBtn.textContent = res.kind === "archive" ? "保存 zip" : "保存文件";
+    el.doneTip.className = "status";
+    el.doneTip.textContent =
+      res.kind === "archive"
+        ? "结果是一个不压缩的 zip，文件夹结构都在里面。点下面按钮交给浏览器下载。"
+        : "这个包里是单个文件，直接存原文件；文件名可以自己改。";
+    el.doneCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+  }
+
+  function save() {
+    const res = st.result;
+    if (!res) return;
+    let name = (el.outName.value || "").trim() || res.name;
+    if (!/[\w.-]$/.test(name)) name = res.name;
+    const isZip = res.kind === "archive";
+    if (isZip && !/\.zip$/i.test(name)) name += ".zip";
+    try {
+      if (st.url) URL.revokeObjectURL(st.url);
+      const blob = new Blob(res.parts, {
+        type: isZip ? "application/zip" : "application/octet-stream",
+      });
+      st.url = URL.createObjectURL(blob);
+      const a = document.createElement("a");
+      a.href = st.url;
+      a.download = name;
+      a.rel = "noopener";
+      document.body.appendChild(a);
+      a.click();
+      setTimeout(() => a.remove(), 1500);
+      el.doneTip.className = "status ok";
+      el.doneTip.textContent =
+        "已交给浏览器下载（" + human(res.size) + "）。iPhone 到「文件」App 的下载里找，安卓到「下载」里找。";
+    } catch (e) {
+      el.doneTip.className = "status err";
+      el.doneTip.textContent = "下载失败：" + (e.message || e) + "。内容太大时手机浏览器存不下，试试用电脑解。";
+    }
+  }
+
+  el.pkg.addEventListener("change", () => inspect(el.pkg.files));
+  el.keyPick.addEventListener("click", () => el.keyInput.click());
+  el.keyInput.addEventListener("change", () => {
+    loadKey(el.keyInput.files[0] || null);
+  });
+  el.pw.addEventListener("input", refresh);
+  el.unpackBtn.addEventListener("click", start);
+  el.saveBtn.addEventListener("click", save);
+  el.againBtn.addEventListener("click", () => reset(true));
+  el.errReset.addEventListener("click", () => reset(true));
+
+  const zone = $("dropZone");
+  ["dragenter", "dragover"].forEach((ev) =>
+    zone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      zone.style.borderColor = "#2f6f4f";
+      zone.style.background = "#e7f1ea";
+    })
+  );
+  ["dragleave", "drop"].forEach((ev) =>
+    zone.addEventListener(ev, (e) => {
+      e.preventDefault();
+      zone.style.borderColor = "";
+      zone.style.background = "";
+    })
+  );
+  zone.addEventListener("drop", (e) => {
+    const files = e.dataTransfer && e.dataTransfer.files;
+    if (files && files.length) inspect(files);
+  });
+
+  // 测试和调试用：核心逻辑对外暴露一份
+  window.__pakgate = PG;
+  el.unpackBtn.disabled = true;
+})();
+</script>
+</body>
+</html>
