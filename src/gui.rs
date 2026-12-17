@@ -36,7 +36,9 @@ enum Msg {
 
 pub struct App {
     mode: Mode,
-    src: Option<PathBuf>,
+    /// 打包源：可以一次拖进来好几个，打成一个包
+    srcs: Vec<PathBuf>,
+    /// 只要有一个文件夹就是真
     src_is_dir: bool,
     src_files: u64,
     src_bytes: u64,
@@ -199,7 +201,7 @@ impl App {
 
         Self {
             mode,
-            src: None,
+            srcs: Vec::new(),
             src_is_dir: false,
             src_files: 0,
             src_bytes: 0,
@@ -245,7 +247,7 @@ impl App {
         self.rx = None;
         self.reset_result();
         self.password.clear();
-        self.src = None;
+        self.srcs.clear();
         self.src_is_dir = false;
         self.src_files = 0;
         self.src_bytes = 0;
@@ -274,40 +276,51 @@ impl App {
         };
     }
 
-    /// 把选中的文件/文件夹设为打包源，顺便统计大小。
-    fn set_source(&mut self, path: PathBuf) {
-        let is_dir = path.is_dir();
-        let mut files = 1u64;
+    /// 把选中的文件/文件夹设为打包源，顺便统计大小；可以一次给好几个。
+    fn set_sources(&mut self, paths: Vec<PathBuf>) {
+        let mut srcs: Vec<PathBuf> = Vec::new();
+        let mut files = 0u64;
         let mut bytes = 0u64;
-        if is_dir {
-            match ops::scan_dir(&path) {
-                Ok((f, b)) => {
-                    files = f;
-                    bytes = b;
-                }
-                Err(_) => {
-                    files = 0;
-                }
+        let mut any_dir = false;
+        for path in paths {
+            if !path.exists() || srcs.contains(&path) {
+                continue;
             }
-        } else {
-            bytes = std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            if path.is_dir() {
+                any_dir = true;
+                match ops::scan_dir(&path) {
+                    Ok((f, b)) => {
+                        files += f;
+                        bytes += b;
+                    }
+                    Err(_) => {}
+                }
+            } else {
+                files += 1;
+                bytes += std::fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+            }
+            srcs.push(path);
         }
-        self.src = Some(path);
-        self.src_is_dir = is_dir;
+        if srcs.is_empty() {
+            return;
+        }
+        self.srcs = srcs;
+        self.src_is_dir = any_dir;
         self.src_files = files;
         self.src_bytes = bytes;
         self.reset_result();
     }
 
-    /// 接收拖进来的文件；打包模式取第一个，还原模式按 .neg 后缀区分。
+    /// 接收拖进来的文件；打包模式全收下打成一个包，还原模式按 .neg 后缀区分。
     fn accept(&mut self, paths: Vec<PathBuf>) {
         if matches!(self.phase, Phase::Running) {
             return;
         }
         match self.mode {
             Mode::Pack => {
-                if let Some(p) = paths.into_iter().find(|p| p.exists()) {
-                    self.set_source(p);
+                let all: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                if !all.is_empty() {
+                    self.set_sources(all);
                 }
             }
             Mode::Unpack => {
@@ -378,7 +391,7 @@ impl App {
 
     fn start(&mut self, ctx: &egui::Context) {
         let mode = self.mode;
-        let (src, engine, key) = (self.src.clone(), self.engine.clone(), self.key.clone());
+        let (srcs, engine, key) = (self.srcs.clone(), self.engine.clone(), self.key.clone());
         let legacy = self.legacy;
         let lock = self.lock;
         let sfx = if lock { self.sfx } else { true };
@@ -417,21 +430,31 @@ impl App {
             };
 
             let result = match mode {
-                Mode::Pack => match src {
-                    Some(src) => {
-                        let engine_path = ops::default_engine_path(&src, None, sfx);
-                        let key_path = ops::default_key_path(&src, None);
-                        ops::pack(
-                            &src,
-                            &engine_path,
-                            if lock { Some(&key_path) } else { None },
-                            pack_password.as_deref(),
-                            sfx,
-                            lz4,
-                            fast,
-                            zstd,
-                            &mut progress,
-                        )
+                Mode::Pack => if srcs.is_empty() {
+                    Err("还没有选择要打包的文件或文件夹".to_string())
+                } else {
+                    // 多选时按第一项所在的文件夹取名：D:\照片 里选三个文件 → 照片.exe
+                    let base = if srcs.len() == 1 {
+                        srcs[0].clone()
+                    } else {
+                        srcs[0]
+                            .parent()
+                            .map(|p| p.to_path_buf())
+                            .unwrap_or_else(|| srcs[0].clone())
+                    };
+                    let engine_path = ops::default_engine_path(&base, None, sfx);
+                    let key_path = ops::default_key_path(&base, None);
+                    ops::pack_sources(
+                        &srcs,
+                        &engine_path,
+                        if lock { Some(&key_path) } else { None },
+                        pack_password.as_deref(),
+                        sfx,
+                        lz4,
+                        fast,
+                        zstd,
+                        &mut progress,
+                    )
                         .map(|info| {
                             let mut detail = format!(
                                 "解压器  {}\n{}",
@@ -475,8 +498,6 @@ impl App {
                             detail
                         })
                         .map_err(|e| e.message())
-                    }
-                    None => Err("还没有选择要打包的文件或文件夹".to_string()),
                 },
                 Mode::Unpack => match engine {
                     Some(engine) => {
@@ -692,8 +713,14 @@ impl App {
 
     fn drop_text(&self) -> (String, String) {
         match self.mode {
-            Mode::Pack => match &self.src {
-                Some(path) => {
+            Mode::Pack => {
+                if self.srcs.is_empty() {
+                    (
+                        "把文件或文件夹拖到这里".to_string(),
+                        "可以一次拖好几个，会打成一个包".to_string(),
+                    )
+                } else if self.srcs.len() == 1 {
+                    let path = &self.srcs[0];
                     let name = if self.src_is_dir {
                         format!("{}/", file_name(path))
                     } else {
@@ -709,12 +736,17 @@ impl App {
                         format!("{}（点击可换）", ops::human_size(self.src_bytes))
                     };
                     (name, info)
+                } else {
+                    (
+                        format!("已选 {} 项", self.srcs.len()),
+                        format!(
+                            "{} 个文件 · {}（点击可换）",
+                            self.src_files,
+                            ops::human_size(self.src_bytes)
+                        ),
+                    )
                 }
-                None => (
-                    "把文件或文件夹拖到这里".to_string(),
-                    "拖文件夹会整包打成一个文件".to_string(),
-                ),
-            },
+            }
             Mode::Unpack => {
                 let first = match &self.engine {
                     Some(path) => file_name(path),
@@ -756,13 +788,13 @@ impl App {
                         .set_title("选择要打包的文件夹")
                         .pick_folder()
                     {
-                        self.set_source(path);
+                        self.set_sources(vec![path]);
                     }
-                } else if let Some(path) = rfd::FileDialog::new()
-                    .set_title("选择要打包的文件")
-                    .pick_file()
+                } else if let Some(paths) = rfd::FileDialog::new()
+                    .set_title("选择要打包的文件（可多选）")
+                    .pick_files()
                 {
-                    self.set_source(path);
+                    self.set_sources(paths);
                 }
             }
             Mode::Unpack => {
@@ -1019,7 +1051,7 @@ impl App {
             Mode::Unpack => !self.key_needs_password || !self.password.is_empty(),
         };
         let ready = match self.mode {
-            Mode::Pack => self.src.is_some(),
+            Mode::Pack => !self.srcs.is_empty(),
             Mode::Unpack => {
                 let info = self.engine.as_ref().and_then(|p| ops::sfx_info(p));
                 let unlocked = self.legacy.is_some()

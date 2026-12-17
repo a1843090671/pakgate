@@ -1,4 +1,5 @@
 use std::fs::{self, File, OpenOptions};
+use std::collections::HashSet;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
@@ -25,10 +26,12 @@ pub const MAX_SFX_SELF: u64 = 1500 * 1024 * 1024;
 pub const DATA_SUFFIX: &str = "negdata";
 
 pub struct Entry {
-    /// 相对路径，统一用 / 分隔
+    /// 归档里的名字（相对路径），统一用 / 分隔
     pub rel: String,
     pub dir: bool,
     pub size: u64,
+    /// 磁盘上的真实路径；多选打包时各项来自不同目录，不能再靠 root 拼
+    pub src: Option<PathBuf>,
 }
 
 pub struct PackInfo {
@@ -179,27 +182,118 @@ pub fn pack(
     zstd: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<PackInfo> {
+    pack_sources(
+        &[src.to_path_buf()],
+        engine,
+        key_file,
+        password,
+        sfx,
+        lz4,
+        fast,
+        zstd,
+        progress,
+    )
+}
+
+/// 多选打包：一次拖进来的几个文件 / 文件夹打成一个包。
+/// 每一项在归档里占一个顶层名字，所以解出来是一个装着它们的文件夹。
+pub fn pack_sources(
+    sources: &[PathBuf],
+    engine: &Path,
+    key_file: Option<&Path>,
+    password: Option<&str>,
+    sfx: bool,
+    lz4: bool,
+    fast: bool,
+    zstd: bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<PackInfo> {
     let locked = key_file.is_some();
     if !locked && !sfx {
         return Err(NegError::Io(
             "不带钥匙的包必须是可双击的门（否则没有东西能识别它）".into(),
         ));
     }
-    let meta = fs::metadata(src)
-        .map_err(|_| NegError::Io(format!("找不到要打包的：{}", src.display())))?;
-    let is_dir = meta.is_dir();
-    if !is_dir && !meta.is_file() {
-        return Err(NegError::Io("这个类型不支持打包".into()));
+    let first = sources
+        .first()
+        .ok_or_else(|| NegError::Io("还没有选择要打包的文件或文件夹".into()))?;
+    for src in sources {
+        if engine == src.as_path() || key_file == Some(src.as_path()) {
+            return Err(NegError::Io("输出路径与源路径相同，请换个位置".into()));
+        }
     }
-    if engine == src || key_file == Some(src) {
-        return Err(NegError::Io("输出路径与源路径相同，请换个位置".into()));
-    }
+
+    // 单个源沿用老规矩；多个源一律走归档
+    let (root, entries, as_archive, plain_len) = if sources.len() == 1 {
+        let src = first.as_path();
+        let meta = fs::metadata(src)
+            .map_err(|_| NegError::Io(format!("找不到要打包的：{}", src.display())))?;
+        if meta.is_dir() {
+            (src.to_path_buf(), collect_dir(src)?, true, 0)
+        } else if !meta.is_file() {
+            return Err(NegError::Io("这个类型不支持打包".into()));
+        } else if locked {
+            // 上锁的单文件不套归档：数据段就是文件本身
+            (src.to_path_buf(), Vec::new(), false, meta.len())
+        } else {
+            let name = name_of(src)?;
+            let parent = src.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+            (
+                parent,
+                vec![Entry {
+                    rel: name,
+                    dir: false,
+                    size: meta.len(),
+                    src: Some(src.to_path_buf()),
+                }],
+                true,
+                0,
+            )
+        }
+    } else {
+        let mut entries = Vec::new();
+        let mut seen = HashSet::new();
+        for src in sources {
+            let meta = fs::metadata(src)
+                .map_err(|_| NegError::Io(format!("找不到要打包的：{}", src.display())))?;
+            let name = name_of(src)?;
+            if !seen.insert(name.clone()) {
+                return Err(NegError::Io(format!(
+                    "有两个同名的「{name}」，先改个名再一起打包"
+                )));
+            }
+            if meta.is_dir() {
+                entries.push(Entry {
+                    rel: name.clone(),
+                    dir: true,
+                    size: 0,
+                    src: Some(src.clone()),
+                });
+                walk_into(src, &name, &mut entries)?;
+            } else if meta.is_file() {
+                entries.push(Entry {
+                    rel: name,
+                    dir: false,
+                    size: meta.len(),
+                    src: Some(src.clone()),
+                });
+            } else {
+                return Err(NegError::Io(format!(
+                    "这个类型不支持打包：{}",
+                    src.display()
+                )));
+            }
+        }
+        entries.sort_by(|a, b| a.rel.cmp(&b.rel));
+        let parent = first.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
+        (parent, entries, true, 0)
+    };
 
     let mut flags = 0u32;
     if password.is_some() {
         flags |= format::FLAG_PASSWORD;
     }
-    if is_dir {
+    if as_archive {
         flags |= format::FLAG_DIR;
     }
     if lz4 {
@@ -233,34 +327,10 @@ pub fn pack(
     };
     let check = format::check_of(&seed);
 
-    // 不带钥匙时必须用归档格式，否则解压端拿不到原始文件名
-    let (root, entries) = if is_dir {
-        (src.to_path_buf(), collect_dir(src)?)
-    } else if locked {
-        (src.to_path_buf(), Vec::new())
-    } else {
-        let name = src
-            .file_name()
-            .map(|n| n.to_string_lossy().to_string())
-            .ok_or_else(|| NegError::Io("无法取得文件名".into()))?;
-        let parent = src
-            .parent()
-            .unwrap_or_else(|| Path::new("."))
-            .to_path_buf();
-        (
-            parent,
-            vec![Entry {
-                rel: name,
-                dir: false,
-                size: meta.len(),
-            }],
-        )
-    };
-    let as_archive = is_dir || !locked;
     let total = if as_archive {
         archive_size(&entries)
     } else {
-        meta.len()
+        plain_len
     };
     let files = if as_archive {
         entries.iter().filter(|e| !e.dir).count() as u64
@@ -1386,12 +1456,13 @@ fn write_file<R: Read>(input: &mut R, out: &Path) -> NegResult<()> {
 /// 递归收集目录下所有条目，路径统一成 / 分隔，符号链接跳过。
 fn collect_dir(root: &Path) -> NegResult<Vec<Entry>> {
     let mut out = Vec::new();
-    walk(root, root, &mut out)?;
+    walk_into(root, "", &mut out)?;
     out.sort_by(|a, b| a.rel.cmp(&b.rel));
     Ok(out)
 }
 
-fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> NegResult<()> {
+/// prefix 是这些条目在归档里的上级目录名（空 = 直接放在根下）。
+fn walk_into(dir: &Path, prefix: &str, out: &mut Vec<Entry>) -> NegResult<()> {
     let mut children: Vec<PathBuf> = fs::read_dir(dir)
         .map_err(|e| io_err(&format!("读取目录失败 {}", dir.display()), e))?
         .filter_map(|e| e.ok())
@@ -1406,23 +1477,29 @@ fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> NegResult<()> {
         if kind.is_symlink() {
             continue;
         }
-        let rel = path
-            .strip_prefix(root)
-            .unwrap_or(&path)
-            .to_string_lossy()
-            .replace('\\', "/");
+        let name = path
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .unwrap_or_default();
+        let rel = if prefix.is_empty() {
+            name
+        } else {
+            format!("{prefix}/{name}")
+        };
         if kind.is_dir() {
             out.push(Entry {
-                rel,
+                rel: rel.clone(),
                 dir: true,
                 size: 0,
+                src: Some(path.clone()),
             });
-            walk(root, &path, out)?;
+            walk_into(&path, &rel, out)?;
         } else if kind.is_file() {
             out.push(Entry {
                 rel,
                 dir: false,
                 size: meta.len(),
+                src: Some(path),
             });
         }
     }
@@ -1468,7 +1545,10 @@ fn write_archive<W: Write>(
     }
 
     for e in entries.iter().filter(|e| !e.dir) {
-        let path = root.join(&e.rel);
+        let path = match &e.src {
+            Some(p) => p.clone(),
+            None => root.join(&e.rel),
+        };
         let mut fin =
             File::open(&path).map_err(|err| io_err(&format!("打开失败 {}", path.display()), err))?;
         copy_progress(&mut fin, w, done, total, progress)
@@ -1578,6 +1658,12 @@ pub fn scan_dir(root: &Path) -> NegResult<(u64, u64)> {
         .map(|e| e.size)
         .sum::<u64>();
     Ok((files, bytes))
+}
+
+fn name_of(path: &Path) -> NegResult<String> {
+    path.file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .ok_or_else(|| NegError::Io("无法取得文件名".into()))
 }
 
 fn stem_of(path: &Path) -> String {
