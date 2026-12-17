@@ -1,0 +1,1653 @@
+use std::fs::{self, File, OpenOptions};
+use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
+use std::path::{Path, PathBuf};
+
+use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+use rayon::prelude::*;
+use zip::ZipArchive;
+
+use crate::crypto::{KeystreamReader, KeystreamWriter};
+use crate::error::{NegError, NegResult};
+use crate::format::{self, Key};
+
+/// 文件夹归档的魔数：门里装的是这套自定义的目录镜像
+const ARCHIVE_MAGIC: [u8; 8] = *b"NGARCH01";
+
+/// 自解压门末尾的标记：启动器 + 密文 + 24 字节尾注
+const SFX_MAGIC: [u8; 8] = *b"NGSEng01";
+const SFX_FOOTER_LEN: u64 = 64;
+
+/// 单文件自解压的体积上限：超过这个数，Windows 加载器会拒绝运行这个 exe。
+/// 超限时自动拆成「小启动器 + .negdata 数据文件」。
+pub const MAX_SFX_SELF: u64 = 1500 * 1024 * 1024;
+
+/// 拆分模式的数据文件后缀
+pub const DATA_SUFFIX: &str = "negdata";
+
+pub struct Entry {
+    /// 相对路径，统一用 / 分隔
+    pub rel: String,
+    pub dir: bool,
+    pub size: u64,
+}
+
+pub struct PackInfo {
+    pub engine: PathBuf,
+    /// 大包拆分时，数据单独放在这个文件里
+    pub data_file: Option<PathBuf>,
+    /// 上锁模式才有钥匙
+    pub key_file: Option<PathBuf>,
+    /// 是否上锁（需要钥匙）
+    pub locked: bool,
+    pub size: u64,
+    pub plain_size: u64,
+    pub files: u64,
+    pub dirs: u64,
+    pub is_dir: bool,
+    pub is_sfx: bool,
+    pub is_lz4: bool,
+    pub password: bool,
+}
+
+pub struct UnpackInfo {
+    pub out: PathBuf,
+    pub files: u64,
+    pub dirs: u64,
+    pub is_dir: bool,
+}
+
+fn io_err(context: &str, e: io::Error) -> NegError {
+    NegError::Io(format!("{context}：{e}"))
+}
+
+/// 大缓冲拷贝：比 std::io::copy 的 8KB 循环少两个数量级的系统调用。
+fn copy_big<R: Read, W: Write>(input: &mut R, output: &mut W) -> io::Result<u64> {
+    let mut buf = vec![0u8; 1 << 20];
+    let mut total = 0u64;
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Ok(total);
+        }
+        output.write_all(&buf[..n])?;
+        total += n as u64;
+    }
+}
+
+/// 尾注标记：这扇门锁着，必须用钥匙才能打开
+const FOOTER_LOCKED: u32 = 1 << 0;
+/// 尾注标记：数据段是 LZ4 压缩流
+const FOOTER_LZ4: u32 = 1 << 1;
+/// 尾注标记：不上锁，但设了密码
+const FOOTER_PASSWORD: u32 = 1 << 2;
+/// 尾注标记：数据段是极速模式的分块 LZ4
+const FOOTER_CHUNKED: u32 = 1 << 3;
+/// 尾注标记：分块内容是 zstd
+const FOOTER_ZSTD: u32 = 1 << 4;
+
+/// 门的尾注信息
+pub struct SfxInfo {
+    /// 数据段的起点
+    pub offset: u64,
+    /// 数据段的长度
+    pub len: u64,
+    /// 是否加密（需要钥匙）
+    pub locked: bool,
+    /// 数据段是否经过 LZ4 压缩
+    pub lz4: bool,
+    /// 数据段是否是极速模式的分块 LZ4
+    pub chunked: bool,
+    /// 分块内容是 zstd（体积更小）
+    pub zstd: bool,
+    /// 是否设了密码（无钥匙包也会有）
+    pub password: bool,
+    pub iter: u32,
+    pub salt: [u8; 16],
+    pub check: [u8; 16],
+}
+
+/// 检测一个文件是不是自解压门；是则返回尾注信息。
+pub fn sfx_info(path: &Path) -> Option<SfxInfo> {
+    let meta = fs::metadata(path).ok()?;
+    if meta.len() < SFX_FOOTER_LEN {
+        return None;
+    }
+    let mut file = File::open(path).ok()?;
+    file.seek(SeekFrom::End(-(SFX_FOOTER_LEN as i64))).ok()?;
+    let mut buf = [0u8; SFX_FOOTER_LEN as usize];
+    file.read_exact(&mut buf).ok()?;
+    if buf[56..64] != SFX_MAGIC {
+        return None;
+    }
+    let offset = u64::from_be_bytes(buf[0..8].try_into().ok()?);
+    let len = u64::from_be_bytes(buf[8..16].try_into().ok()?);
+    let flags = u32::from_be_bytes(buf[16..20].try_into().ok()?);
+    let iter = u32::from_be_bytes(buf[20..24].try_into().ok()?);
+    let mut salt = [0u8; 16];
+    salt.copy_from_slice(&buf[24..40]);
+    let mut check = [0u8; 16];
+    check.copy_from_slice(&buf[40..56]);
+    // 三段的长度必须严丝合缝，防止把普通 exe 误认成门
+    // （拆分模式下数据文件从 0 开始，所以不再要求 offset > 0）
+    if offset.saturating_add(len).saturating_add(SFX_FOOTER_LEN) != meta.len() {
+        return None;
+    }
+    Some(SfxInfo {
+        offset,
+        len,
+        locked: flags & FOOTER_LOCKED != 0,
+        lz4: flags & FOOTER_LZ4 != 0,
+        chunked: flags & FOOTER_CHUNKED != 0,
+        zstd: flags & FOOTER_ZSTD != 0,
+        password: flags & FOOTER_PASSWORD != 0,
+        iter,
+        salt,
+        check,
+    })
+}
+
+/// 找出一个可见文件背后的真实数据位置：
+/// - 单文件门：就是它自己
+/// - 拆分模式的小启动器：同目录的 .negdata
+pub fn resolve_package(path: &Path) -> Option<PathBuf> {
+    if sfx_info(path).is_some() {
+        return Some(path.to_path_buf());
+    }
+    let data = path.with_extension(DATA_SUFFIX);
+    if data.exists() && sfx_info(&data).is_some() {
+        return Some(data);
+    }
+    None
+}
+
+/// 读出并校验一把钥匙。
+pub fn read_key(path: &Path) -> NegResult<Key> {
+    let bytes = fs::read(path).map_err(|_| NegError::NoKey)?;
+    Key::parse(&bytes)
+}
+
+/// 打包：给出 key_file 就是「上锁的门」，不给就是「双击即开的压缩包」。
+/// lz4 为真时先过一层 LZ4 压缩；fast 为真时改成分块 LZ4，压和解都能多线程。
+pub fn pack(
+    src: &Path,
+    engine: &Path,
+    key_file: Option<&Path>,
+    password: Option<&str>,
+    sfx: bool,
+    lz4: bool,
+    fast: bool,
+    zstd: bool,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<PackInfo> {
+    let locked = key_file.is_some();
+    if !locked && !sfx {
+        return Err(NegError::Io(
+            "不带钥匙的包必须是可双击的门（否则没有东西能识别它）".into(),
+        ));
+    }
+    let meta = fs::metadata(src)
+        .map_err(|_| NegError::Io(format!("找不到要打包的：{}", src.display())))?;
+    let is_dir = meta.is_dir();
+    if !is_dir && !meta.is_file() {
+        return Err(NegError::Io("这个类型不支持打包".into()));
+    }
+    if engine == src || key_file == Some(src) {
+        return Err(NegError::Io("输出路径与源路径相同，请换个位置".into()));
+    }
+
+    let mut flags = 0u32;
+    if password.is_some() {
+        flags |= format::FLAG_PASSWORD;
+    }
+    if is_dir {
+        flags |= format::FLAG_DIR;
+    }
+    if lz4 {
+        flags |= format::FLAG_LZ4;
+    }
+    // zstd 一律分块（块内独立，压和解都能并行）
+    if zstd {
+        flags |= format::FLAG_ZSTD | format::FLAG_CHUNKED;
+    }
+    // 极速模式只对 LZ4 有意义：分块了才能多线程压
+    let fast = fast && lz4 && !zstd;
+    if fast {
+        flags |= format::FLAG_CHUNKED;
+    }
+
+    // 有密码就从密码派生种子，没密码就真随机
+    let (seed, salt, iter) = match password {
+        Some(pw) => {
+            let mut salt = [0u8; 16];
+            getrandom::getrandom(&mut salt)
+                .map_err(|e| NegError::Io(format!("随机数不可用：{e}")))?;
+            let iter = format::DEFAULT_ITER;
+            (format::derive_seed(pw, &salt, iter), salt, iter)
+        }
+        None => {
+            let mut seed = [0u8; 32];
+            getrandom::getrandom(&mut seed)
+                .map_err(|e| NegError::Io(format!("随机数不可用：{e}")))?;
+            (seed, [0u8; 16], 0u32)
+        }
+    };
+    let check = format::check_of(&seed);
+
+    // 不带钥匙时必须用归档格式，否则解压端拿不到原始文件名
+    let (root, entries) = if is_dir {
+        (src.to_path_buf(), collect_dir(src)?)
+    } else if locked {
+        (src.to_path_buf(), Vec::new())
+    } else {
+        let name = src
+            .file_name()
+            .map(|n| n.to_string_lossy().to_string())
+            .ok_or_else(|| NegError::Io("无法取得文件名".into()))?;
+        let parent = src
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .to_path_buf();
+        (
+            parent,
+            vec![Entry {
+                rel: name,
+                dir: false,
+                size: meta.len(),
+            }],
+        )
+    };
+    let as_archive = is_dir || !locked;
+    let total = if as_archive {
+        archive_size(&entries)
+    } else {
+        meta.len()
+    };
+    let files = if as_archive {
+        entries.iter().filter(|e| !e.dir).count() as u64
+    } else {
+        1
+    };
+    let dirs = if as_archive {
+        entries.iter().filter(|e| e.dir).count() as u64
+    } else {
+        0
+    };
+
+    // 大包必须拆：exe 超过约 2GB 时 Windows 会拒绝加载
+    let split = sfx && total > MAX_SFX_SELF;
+    let data_path = if split {
+        engine.with_extension(DATA_SUFFIX)
+    } else {
+        engine.to_path_buf()
+    };
+
+    let written = (|| -> NegResult<(Option<[u8; 32]>, u64)> {
+        // 自解压门先铺一层「只读启动器」当门脸
+        let (mut fout, offset) = if sfx {
+            let launcher = opener_exe()?;
+            if launcher == engine {
+                return Err(NegError::Io("不能把门写回程序自己".into()));
+            }
+            fs::copy(&launcher, engine)
+                .map_err(|e| io_err(&format!("复制启动器失败 {}", engine.display()), e))?;
+            if split {
+                // 数据装不进 exe：单独放 .negdata，exe 只留启动器
+                let file = File::create(&data_path).map_err(|e| {
+                    io_err(&format!("创建数据文件失败 {}", data_path.display()), e)
+                })?;
+                (BufWriter::with_capacity(1 << 20, file), 0u64)
+            } else {
+                let offset = fs::metadata(engine)
+                    .map_err(|e| io_err("读取启动器大小失败", e))?
+                    .len();
+                let file = OpenOptions::new()
+                    .append(true)
+                    .open(engine)
+                    .map_err(|e| io_err(&format!("打开解压器失败 {}", engine.display()), e))?;
+                (BufWriter::with_capacity(1 << 20, file), offset)
+            }
+        } else {
+            let file = File::create(engine)
+                .map_err(|e| io_err(&format!("创建解压器失败 {}", engine.display()), e))?;
+            (BufWriter::with_capacity(1 << 20, file), 0u64)
+        };
+
+        // 有锁，或者不上锁但设了密码：都要加密数据段
+        let (mut fout, data_size, digest) = if locked || password.is_some() {
+            let block = format::DEFAULT_BLOCK as usize;
+            let mut writer = KeystreamWriter::new(fout, seed, block, total, |_, _| {});
+            write_body(
+                &mut writer, &root, as_archive, &entries, lz4, fast, zstd, total, progress,
+            )?;
+            let (fout, digest, size) = writer.finish().map_err(|e| io_err("收尾失败", e))?;
+            (fout, size, Some(digest))
+        } else {
+            let size =
+                write_plain_body(&mut fout, &root, &entries, lz4, fast, zstd, total, progress)?;
+            (fout, size, None)
+        };
+
+        if sfx {
+            let mut footer_flags = 0u32;
+            if locked {
+                footer_flags |= FOOTER_LOCKED;
+            }
+            if lz4 {
+                footer_flags |= FOOTER_LZ4;
+            }
+            if fast || zstd {
+                footer_flags |= FOOTER_CHUNKED;
+            }
+            if zstd {
+                footer_flags |= FOOTER_ZSTD;
+            }
+            if !locked && password.is_some() {
+                footer_flags |= FOOTER_PASSWORD;
+            }
+            fout.write_all(&offset.to_be_bytes())
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&data_size.to_be_bytes())
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&footer_flags.to_be_bytes())
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&iter.to_be_bytes())
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&salt)
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&check)
+                .map_err(|e| io_err("写入尾注失败", e))?;
+            fout.write_all(&SFX_MAGIC)
+                .map_err(|e| io_err("写入尾注失败", e))?;
+        }
+        fout.flush().map_err(|e| io_err("写入失败", e))?;
+        Ok((digest, data_size))
+    })();
+
+    let (digest, data_size) = match written {
+        Ok(v) => v,
+        Err(e) => {
+            let _ = fs::remove_file(engine);
+            if split {
+                let _ = fs::remove_file(&data_path);
+            }
+            return Err(e);
+        }
+    };
+
+    // 上锁模式才写钥匙；密码模式下钥匙里不留明文种子
+    if let Some(key_path) = key_file {
+        let stored_seed = if password.is_some() { [0u8; 32] } else { seed };
+        let key = Key {
+            flags,
+            block_size: format::DEFAULT_BLOCK,
+            size: data_size,
+            iter,
+            salt,
+            check,
+            seed: stored_seed,
+            digest: digest.ok_or_else(|| NegError::Io("内部错误：缺少校验值".into()))?,
+            plain_size: total,
+        };
+        let bytes = key
+            .to_bytes()
+            .map_err(|e| NegError::Io(format!("生成钥匙失败：{e}")))?;
+        fs::write(key_path, bytes).map_err(|e| NegError::Io(format!("写入钥匙失败：{e}")))?;
+    }
+
+    Ok(PackInfo {
+        engine: engine.to_path_buf(),
+        data_file: if split { Some(data_path.clone()) } else { None },
+        key_file: key_file.map(|p| p.to_path_buf()),
+        locked,
+        size: data_size,
+        plain_size: total,
+        files,
+        dirs,
+        is_dir: as_archive,
+        is_sfx: sfx,
+        is_lz4: lz4,
+        password: password.is_some(),
+    })
+}
+
+/// 极速模式的分块大小：每块独立压，不跨块引用。
+const FAST_CHUNK: usize = 4 * 1024 * 1024;
+/// 一次并行压多少块。
+const FAST_BATCH: usize = 8;
+/// 分块格式里每块的头部：压缩后长度 + 原始长度，各 4 字节。
+const CHUNK_HEADER: usize = 8;
+/// zstd 的压缩级别：3 是速度与体积的平衡点，再往上体积收益递减、速度掉得快。
+const ZSTD_LEVEL: i32 = 5;
+
+/// 极速模式的压缩器：明文按块攒，攒够一批就丢进线程池并行压，
+/// 再按顺序写出「[压缩后长度][原始长度][数据]」。
+/// 每块都从零开始压，所以块之间互不依赖，压和解都能拆开并行。
+struct ChunkEncoder<'a, W: Write> {
+    inner: &'a mut W,
+    chunks: Vec<ChunkBuf>,
+    filled: usize,
+    /// 真用 zstd，假用 LZ4
+    zstd: bool,
+}
+
+struct ChunkBuf {
+    plain: Vec<u8>,
+    plain_len: usize,
+    comp: Vec<u8>,
+    comp_len: usize,
+}
+
+impl<'a, W: Write> ChunkEncoder<'a, W> {
+    fn new(inner: &'a mut W, zstd: bool) -> Self {
+        let cap = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
+        let chunks = (0..FAST_BATCH)
+            .map(|_| ChunkBuf {
+                plain: vec![0u8; FAST_CHUNK],
+                plain_len: 0,
+                comp: vec![0u8; cap],
+                comp_len: 0,
+            })
+            .collect();
+        Self {
+            inner,
+            chunks,
+            filled: 0,
+            zstd,
+        }
+    }
+
+    /// 把前 `count` 块并行压好、按顺序写出。
+    fn flush_batch(&mut self, count: usize) -> io::Result<()> {
+        if count == 0 {
+            return Ok(());
+        }
+        let zstd = self.zstd;
+        self.chunks[..count]
+            .par_iter_mut()
+            .try_for_each(|c| -> io::Result<()> {
+                let n = c.plain_len;
+                let src = &c.plain[..n];
+                let clen = if zstd {
+                    let packed = zstd::bulk::compress(src, ZSTD_LEVEL)
+                        .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?;
+                    let plen = packed.len();
+                    if plen > c.comp.len() {
+                        c.comp = packed;
+                    } else {
+                        c.comp[..plen].copy_from_slice(&packed);
+                    }
+                    plen
+                } else {
+                    lz4_flex::block::compress_into(src, &mut c.comp)
+                        .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?
+                };
+                // 压不动就别硬压：直接用原文更省
+                c.comp_len = if clen >= n { 0 } else { clen };
+                Ok(())
+            })?;
+
+        let chunks = &self.chunks[..count];
+        let inner = &mut *self.inner;
+        for c in chunks {
+            inner.write_all(&(c.comp_len as u32).to_be_bytes())?;
+            inner.write_all(&(c.plain_len as u32).to_be_bytes())?;
+            if c.comp_len == 0 {
+                inner.write_all(&c.plain[..c.plain_len])?;
+            } else {
+                inner.write_all(&c.comp[..c.comp_len])?;
+            }
+        }
+        for c in &mut self.chunks[..count] {
+            c.plain_len = 0;
+            c.comp_len = 0;
+        }
+        Ok(())
+    }
+
+    /// 收尾：把最后不满一批的块也压出去。
+    fn finish(mut self) -> io::Result<()> {
+        let full = self.filled;
+        self.flush_batch(full)?;
+        // 剩下那半块在 full 这个位置上，挪到队首单独压一次
+        if self.chunks[full].plain_len > 0 {
+            self.chunks.swap(full, 0);
+            self.flush_batch(1)?;
+        }
+        self.inner.flush()
+    }
+}
+
+impl<W: Write> Write for ChunkEncoder<'_, W> {
+    fn write(&mut self, data: &[u8]) -> io::Result<usize> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let idx = self.filled;
+            let start = self.chunks[idx].plain_len;
+            let take = (FAST_CHUNK - start).min(rest.len());
+            self.chunks[idx].plain[start..start + take].copy_from_slice(&rest[..take]);
+            self.chunks[idx].plain_len += take;
+            rest = &rest[take..];
+            if self.chunks[idx].plain_len == FAST_CHUNK {
+                self.filled += 1;
+                if self.filled == FAST_BATCH {
+                    self.flush_batch(FAST_BATCH)?;
+                    self.filled = 0;
+                }
+            }
+        }
+        Ok(data.len())
+    }
+
+    /// 这里不提前压：块不压满就压会在流里留下碎块，等收尾一起处理。
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 极速模式的解压器：一次读一批块，多线程并行还原，再按顺序喂给调用方。
+struct ChunkDecoder<'a, R: Read> {
+    inner: &'a mut R,
+    slots: Vec<DecChunk>,
+    /// 这一批里读到了几块
+    ready: usize,
+    /// 正在喂第几块
+    cursor: usize,
+    pos: usize,
+    /// 真按 zstd 解，假按 LZ4 解
+    zstd: bool,
+}
+
+struct DecChunk {
+    comp: Vec<u8>,
+    plain: Vec<u8>,
+    /// 0 表示这块是原文，没压
+    clen: usize,
+    plen: usize,
+}
+
+impl<'a, R: Read> ChunkDecoder<'a, R> {
+    fn new(inner: &'a mut R, zstd: bool) -> Self {
+        let cap = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
+        let slots = (0..FAST_BATCH)
+            .map(|_| DecChunk {
+                comp: vec![0u8; cap],
+                plain: vec![0u8; FAST_CHUNK],
+                clen: 0,
+                plen: 0,
+            })
+            .collect();
+        Self {
+            inner,
+            slots,
+            ready: 0,
+            cursor: 0,
+            pos: 0,
+            zstd,
+        }
+    }
+
+    /// 读一块的头 + 数据；流正常结束返回 false。
+    fn read_one(&mut self, idx: usize) -> io::Result<bool> {
+        let mut hdr = [0u8; CHUNK_HEADER];
+        let mut got = 0;
+        while got < CHUNK_HEADER {
+            let n = self.inner.read(&mut hdr[got..])?;
+            if n == 0 {
+                if got == 0 {
+                    return Ok(false);
+                }
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "分块头被截断",
+                ));
+            }
+            got += n;
+        }
+        let clen = u32::from_be_bytes(hdr[0..4].try_into().unwrap()) as usize;
+        let plen = u32::from_be_bytes(hdr[4..8].try_into().unwrap()) as usize;
+        let limit = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
+        // clen 为 0 表示这一块压不动，存的是原文
+        if plen > FAST_CHUNK || (clen != 0 && clen > limit) {
+            return Err(io::Error::new(io::ErrorKind::InvalidData, "分块长度异常"));
+        }
+        let n = if clen == 0 { plen } else { clen };
+        let slot = &mut self.slots[idx];
+        let mut got = 0;
+        while got < n {
+            let read = self.inner.read(&mut slot.comp[got..n])?;
+            if read == 0 {
+                return Err(io::Error::new(
+                    io::ErrorKind::UnexpectedEof,
+                    "分块数据被截断",
+                ));
+            }
+            got += read;
+        }
+        slot.clen = clen;
+        slot.plen = plen;
+        Ok(true)
+    }
+
+    /// 攒一批块并行解开；返回这一批的块数。
+    fn fill_batch(&mut self) -> io::Result<usize> {
+        let mut k = 0;
+        while k < FAST_BATCH && self.read_one(k)? {
+            k += 1;
+        }
+        let zstd = self.zstd;
+        self.slots[..k]
+            .par_iter_mut()
+            .try_for_each(|c| -> io::Result<()> {
+                if c.clen == 0 {
+                    return Ok(());
+                }
+                if zstd {
+                    let out = zstd::bulk::decompress(&c.comp[..c.clen], c.plen).map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("解压失败：{e}"))
+                    })?;
+                    if out.len() != c.plen {
+                        return Err(io::Error::new(io::ErrorKind::InvalidData, "分块长度对不上"));
+                    }
+                    c.plain[..c.plen].copy_from_slice(&out);
+                    return Ok(());
+                }
+                let out = lz4_flex::block::decompress_into(&c.comp[..c.clen], &mut c.plain[..c.plen])
+                    .map_err(|e| {
+                        io::Error::new(io::ErrorKind::InvalidData, format!("解压失败：{e}"))
+                    })?;
+                if out != c.plen {
+                    return Err(io::Error::new(io::ErrorKind::InvalidData, "分块长度对不上"));
+                }
+                Ok(())
+            })?;
+        self.ready = k;
+        self.cursor = 0;
+        self.pos = 0;
+        Ok(k)
+    }
+}
+
+impl<R: Read> Read for ChunkDecoder<'_, R> {
+    fn read(&mut self, out: &mut [u8]) -> io::Result<usize> {
+        if out.is_empty() {
+            return Ok(0);
+        }
+        while self.cursor >= self.ready {
+            if self.fill_batch()? == 0 {
+                return Ok(0);
+            }
+        }
+        let slot = &self.slots[self.cursor];
+        // 没压过的块直接用原文那份，省一次拷贝
+        let src = if slot.clen == 0 {
+            &slot.comp[..slot.plen]
+        } else {
+            &slot.plain[..slot.plen]
+        };
+        let n = (slot.plen - self.pos).min(out.len());
+        out[..n].copy_from_slice(&src[self.pos..self.pos + n]);
+        self.pos += n;
+        if self.pos == slot.plen {
+            self.cursor += 1;
+            self.pos = 0;
+        }
+        Ok(n)
+    }
+}
+
+/// 后台写盘器：还原时把落盘放到另一个线程，让解密、校验、解压和写盘重叠。
+/// 只对够大的文件用，小文件直接写反而更省事。
+struct AsyncWriter<W: Write + Send + 'static> {
+    tx: Option<std::sync::mpsc::Sender<Option<(Vec<u8>, usize)>>>,
+    free: std::sync::mpsc::Receiver<Vec<u8>>,
+    done: std::sync::mpsc::Receiver<(W, io::Result<()>)>,
+    buf: Vec<u8>,
+    fill: usize,
+}
+
+impl<W: Write + Send + 'static> AsyncWriter<W> {
+    fn new(inner: W) -> Self {
+        use std::sync::mpsc;
+        let (tx, work_rx) = mpsc::channel::<Option<(Vec<u8>, usize)>>();
+        let (free_tx, free) = mpsc::channel::<Vec<u8>>();
+        let (done_tx, done) = mpsc::channel::<(W, io::Result<()>)>();
+        std::thread::spawn(move || {
+            let mut inner = inner;
+            let mut result = Ok(());
+            while let Ok(job) = work_rx.recv() {
+                let Some((buf, n)) = job else { break };
+                for part in buf[..n].chunks(1 << 20) {
+                    if let Err(e) = inner.write_all(part) {
+                        result = Err(e);
+                        break;
+                    }
+                }
+                if result.is_err() || free_tx.send(buf).is_err() {
+                    break;
+                }
+            }
+            if result.is_ok() {
+                result = inner.flush();
+            }
+            let _ = done_tx.send((inner, result));
+        });
+        Self {
+            tx: Some(tx),
+            free,
+            done,
+            buf: vec![0u8; 4 << 20],
+            fill: 0,
+        }
+    }
+
+    fn feed(&mut self, data: &[u8]) -> io::Result<()> {
+        let mut rest = data;
+        while !rest.is_empty() {
+            let take = (self.buf.len() - self.fill).min(rest.len());
+            self.buf[self.fill..self.fill + take].copy_from_slice(&rest[..take]);
+            self.fill += take;
+            rest = &rest[take..];
+            if self.fill == self.buf.len() {
+                self.spill()?;
+            }
+        }
+        Ok(())
+    }
+
+    fn spill(&mut self) -> io::Result<()> {
+        if self.fill == 0 {
+            return Ok(());
+        }
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "写入器已收尾"))?;
+        let buf = std::mem::take(&mut self.buf);
+        tx.send(Some((buf, self.fill)))
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "写盘线程已退出"))?;
+        self.buf = self.free.recv().unwrap_or_else(|_| vec![0u8; 4 << 20]);
+        self.fill = 0;
+        Ok(())
+    }
+
+    fn finish(mut self) -> io::Result<W> {
+        self.spill()?;
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(None);
+        }
+        let (inner, result) = self
+            .done
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "写盘线程已退出"))?;
+        result?;
+        Ok(inner)
+    }
+}
+
+impl<W: Write + Send + 'static> Write for AsyncWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.feed(buf)?;
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+/// 不加密的写入路径：归档流（可选 LZ4）直接落盘，返回数据段长度。
+fn write_plain_body<W: Write>(
+    w: &mut W,
+    root: &Path,
+    entries: &[Entry],
+    lz4: bool,
+    fast: bool,
+    zstd: bool,
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<u64> {
+    let mut counted = Counted { inner: w, n: 0 };
+    if zstd {
+        let mut encoder = ChunkEncoder::new(&mut counted, true);
+        write_payload(&mut encoder, root, true, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else if lz4 && fast {
+        let mut encoder = ChunkEncoder::new(&mut counted, false);
+        write_payload(&mut encoder, root, true, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else if lz4 {
+        let mut encoder = FrameEncoder::new(&mut counted);
+        write_payload(&mut encoder, root, true, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else {
+        write_payload(&mut counted, root, true, entries, total, progress)?;
+    }
+    Ok(counted.n)
+}
+
+/// 数数用的写入包装：统计真正落盘的字节数。
+struct Counted<W: Write> {
+    inner: W,
+    n: u64,
+}
+
+impl<W: Write> Write for Counted<W> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        let n = self.inner.write(buf)?;
+        self.n += n as u64;
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// 把负载写进加密流；开了 LZ4 就先压再加密。
+fn write_body<W: Write + Send + 'static>(
+    writer: &mut crate::crypto::KeystreamWriter<W, impl FnMut(u64, u64)>,
+    src: &Path,
+    is_dir: bool,
+    entries: &[Entry],
+    lz4: bool,
+    fast: bool,
+    zstd: bool,
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<()> {
+    if zstd {
+        let mut encoder = ChunkEncoder::new(&mut *writer, true);
+        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else if lz4 && fast {
+        let mut encoder = ChunkEncoder::new(&mut *writer, false);
+        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else if lz4 {
+        let mut encoder = FrameEncoder::new(&mut *writer);
+        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
+        encoder
+            .finish()
+            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    } else {
+        write_payload(writer, src, is_dir, entries, total, progress)?;
+    }
+    Ok(())
+}
+
+/// 只读启动器：和完整版放在同一个目录，打包时被复制进门里。
+/// 找不到就报错——绝不允许把「能打包的完整版」分发出去。
+fn opener_exe() -> NegResult<PathBuf> {
+    let self_exe = std::env::current_exe().map_err(|e| io_err("找不到自身程序", e))?;
+    let dir = self_exe
+        .parent()
+        .map(|p| p.to_path_buf())
+        .unwrap_or_else(|| PathBuf::from("."));
+    let candidate = dir.join("pakgate-opener.exe");
+    if candidate.exists() {
+        return Ok(candidate);
+    }
+    Err(NegError::Io(format!(
+        "缺少只读启动器：{}\n请把 pakgate-opener.exe 放在完整版旁边",
+        candidate.display()
+    )))
+}
+
+/// 带进度的 1MB 大缓冲拷贝：进度按明文（压缩前）字节数上报。
+fn copy_progress<R: Read, W: Write>(
+    input: &mut R,
+    output: &mut W,
+    done: &mut u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> io::Result<()> {
+    let mut buf = vec![0u8; 1 << 20];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            return Ok(());
+        }
+        output.write_all(&buf[..n])?;
+        *done += n as u64;
+        progress(*done, total);
+    }
+}
+
+/// 把「单文件内容」或「文件夹归档」写进加密流。
+fn write_payload<W: Write>(
+    w: &mut W,
+    src: &Path,
+    is_dir: bool,
+    entries: &[Entry],
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<()> {
+    let mut done = 0u64;
+    if is_dir {
+        write_archive(w, src, entries, &mut done, total, progress)
+    } else {
+        let mut fin = File::open(src).map_err(|e| io_err("打开源文件失败", e))?;
+        copy_progress(&mut fin, w, &mut done, total, progress)
+            .map_err(|e| io_err("写入失败", e))?;
+        Ok(())
+    }
+}
+
+/// 还原：用钥匙开门，最后比对校验值；校验不过就把产物删干净。
+pub fn unpack(
+    engine: &Path,
+    key_path: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<UnpackInfo> {
+    // 门没锁就不用钥匙，直接解
+    if let Some(info) = sfx_info(engine) {
+        if !info.locked {
+            return unpack_plain(engine, out, password, progress);
+        }
+    }
+
+    let key = read_key(key_path)?;
+    let seed = key.resolve_seed(password)?;
+
+    // 门可以是普通数据文件，也可以是自解压 exe：后者要跳过启动器、只看数据段
+    let (data_offset, data_len) = match sfx_info(engine) {
+        Some(info) => (info.offset, info.len),
+        None => {
+            let meta = fs::metadata(engine).map_err(|_| NegError::NoEngine)?;
+            (0u64, meta.len())
+        }
+    };
+    if data_len != key.size {
+        return Err(NegError::BadEngine);
+    }
+
+    // 输出位置必须是空的，避免把已有文件覆盖掉、也避免失败清理误删
+    if out.exists() {
+        let occupied = fs::read_dir(out)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if occupied || !out.is_dir() {
+            return Err(NegError::Io(format!(
+                "输出位置已存在：{}",
+                out.display()
+            )));
+        }
+    }
+
+    let mut fin = File::open(engine).map_err(|e| io_err("打开解压器失败", e))?;
+    if data_offset > 0 {
+        fin.seek(SeekFrom::Start(data_offset))
+            .map_err(|e| io_err("定位密文失败", e))?;
+    }
+    let fin = fin.take(key.size);
+    let block = key.block_size as usize;
+    let mut reader = KeystreamReader::new(fin, seed, block, key.size, progress);
+
+    let is_dir = key.is_dir();
+    let is_lz4 = key.is_lz4();
+    let chunked = key.is_chunked();
+    let zstd = key.is_zstd();
+    let mut digest = [0u8; 32];
+    let outcome = if zstd || (is_lz4 && chunked) {
+        let mut decoder = ChunkDecoder::new(&mut reader, zstd);
+        let result = if is_dir {
+            read_archive(&mut decoder, out)
+        } else {
+            write_file(&mut decoder, out).map(|_| (1u64, 0u64))
+        };
+        drop(decoder);
+        digest = reader.digest();
+        result
+    } else if is_lz4 {
+        let mut decoder = FrameDecoder::new(&mut reader);
+        let result = if is_dir {
+            read_archive(&mut decoder, out)
+        } else {
+            write_file(&mut decoder, out).map(|_| (1u64, 0u64))
+        };
+        drop(decoder);
+        digest = reader.digest();
+        result
+    } else {
+        let result = if is_dir {
+            read_archive(&mut reader, out)
+        } else {
+            write_file(&mut reader, out).map(|_| (1u64, 0u64))
+        };
+        digest = reader.digest();
+        result
+    };
+
+    let cleanup = || {
+        if is_dir {
+            let _ = fs::remove_dir_all(out);
+        } else {
+            let _ = fs::remove_file(out);
+        }
+    };
+
+    match outcome {
+        Ok((files, dirs)) => {
+            if digest != key.digest {
+                cleanup();
+                return Err(NegError::Corrupt);
+            }
+            if !is_dir {
+                let written = fs::metadata(out).map(|m| m.len()).unwrap_or(0);
+                if written != key.plain_size {
+                    cleanup();
+                    return Err(NegError::Corrupt);
+                }
+            }
+            Ok(UnpackInfo {
+                out: out.to_path_buf(),
+                files,
+                dirs,
+                is_dir,
+            })
+        }
+        Err(e) => {
+            cleanup();
+            Err(e)
+        }
+    }
+}
+
+/// 还原不带钥匙的包：双击即开的压缩包走这条路。设了密码就要验密码。
+pub fn unpack_plain(
+    engine: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<UnpackInfo> {
+    let info = match sfx_info(engine) {
+        Some(i) if !i.locked => i,
+        _ => return Err(NegError::NoEngine),
+    };
+
+    // 设了密码的包：先验密码，再派生密钥流种子
+    let seed = if info.password {
+        let pw = password.ok_or(NegError::NeedPassword)?;
+        let seed = format::derive_seed(pw, &info.salt, info.iter);
+        if format::check_of(&seed) != info.check {
+            return Err(NegError::BadPassword);
+        }
+        Some(seed)
+    } else {
+        None
+    };
+
+    if out.exists() {
+        let occupied = fs::read_dir(out)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if occupied || !out.is_dir() {
+            return Err(NegError::Io(format!(
+                "输出位置已存在：{}",
+                out.display()
+            )));
+        }
+    }
+
+    let mut fin = File::open(engine).map_err(|e| io_err("打开解压器失败", e))?;
+    fin.seek(SeekFrom::Start(info.offset))
+        .map_err(|e| io_err("定位数据失败", e))?;
+    let fin = fin.take(info.len);
+
+    let outcome = match seed {
+        // 加密路径：先解密再解压
+        Some(seed) => {
+            let block = format::DEFAULT_BLOCK as usize;
+            let mut reader = KeystreamReader::new(fin, seed, block, info.len, progress);
+            if info.zstd || (info.lz4 && info.chunked) {
+                let mut decoder = ChunkDecoder::new(&mut reader, info.zstd);
+                read_archive(&mut decoder, out)
+            } else if info.lz4 {
+                let mut decoder = FrameDecoder::new(&mut reader);
+                read_archive(&mut decoder, out)
+            } else {
+                read_archive(&mut reader, out)
+            }
+        }
+        // 明文路径：直接读
+        None => {
+            let mut meter = Meter {
+                inner: fin,
+                read: 0,
+                total: info.len,
+                cb: progress,
+            };
+            if info.zstd || (info.lz4 && info.chunked) {
+                let mut decoder = ChunkDecoder::new(&mut meter, info.zstd);
+                read_archive(&mut decoder, out)
+            } else if info.lz4 {
+                let mut decoder = FrameDecoder::new(&mut meter);
+                read_archive(&mut decoder, out)
+            } else {
+                read_archive(&mut meter, out)
+            }
+        }
+    };
+
+    match outcome {
+        Ok((files, dirs)) => Ok(UnpackInfo {
+            out: out.to_path_buf(),
+            files,
+            dirs,
+            is_dir: true,
+        }),
+        Err(e) => {
+            let _ = fs::remove_dir_all(out);
+            Err(e)
+        }
+    }
+}
+
+/// 旧时代的压缩格式：能解，但快不了——慢的是格式里的算法，不是程序。
+#[derive(Clone, Copy, PartialEq)]
+pub enum LegacyKind {
+    Zip,
+    SevenZ,
+}
+
+impl LegacyKind {
+    pub fn name(self) -> &'static str {
+        match self {
+            LegacyKind::Zip => "zip",
+            LegacyKind::SevenZ => "7z",
+        }
+    }
+
+    /// 这个格式的算法上限，用于界面提示
+    pub fn speed_hint(self) -> &'static str {
+        match self {
+            LegacyKind::Zip => "约 300-400 MB/s（Deflate 算法上限）",
+            LegacyKind::SevenZ => "约 50-100 MB/s（LZMA 算法上限）",
+        }
+    }
+
+    pub fn why_slow(self) -> &'static str {
+        match self {
+            LegacyKind::Zip => "慢的是 Deflate 这个 1993 年的算法，不是本程序",
+            LegacyKind::SevenZ => "慢的是 LZMA 这个高压缩率算法，不是本程序",
+        }
+    }
+}
+
+/// 按扩展名判断是不是旧格式压缩包
+pub fn legacy_kind(path: &Path) -> Option<LegacyKind> {
+    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
+    match ext.as_str() {
+        "zip" => Some(LegacyKind::Zip),
+        "7z" => Some(LegacyKind::SevenZ),
+        _ => None,
+    }
+}
+
+/// 解旧格式压缩包。密码可留空；填了就当作需要密码。
+pub fn unpack_legacy(
+    src: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<UnpackInfo> {
+    let kind = legacy_kind(src).ok_or_else(|| NegError::Io("不认识的压缩格式".into()))?;
+
+    if out.exists() {
+        let occupied = fs::read_dir(out)
+            .map(|mut d| d.next().is_some())
+            .unwrap_or(true);
+        if occupied || !out.is_dir() {
+            return Err(NegError::Io(format!(
+                "输出位置已存在：{}",
+                out.display()
+            )));
+        }
+    }
+    fs::create_dir_all(out).map_err(|e| io_err("创建输出目录失败", e))?;
+
+    let result = match kind {
+        LegacyKind::Zip => unpack_zip(src, out, password, progress),
+        LegacyKind::SevenZ => unpack_7z(src, out, password, progress),
+    };
+
+    match result {
+        Ok((files, dirs)) => Ok(UnpackInfo {
+            out: out.to_path_buf(),
+            files,
+            dirs,
+            is_dir: true,
+        }),
+        Err(e) => {
+            let _ = fs::remove_dir_all(out);
+            Err(e)
+        }
+    }
+}
+
+/// 防目录穿越：拒绝绝对路径和 `..`
+fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
+    use std::path::Component;
+    let rel = Path::new(name);
+    if rel.is_absolute() {
+        return None;
+    }
+    let mut out = root.to_path_buf();
+    for part in rel.components() {
+        match part {
+            Component::Normal(p) => out.push(p),
+            Component::CurDir => {}
+            _ => return None,
+        }
+    }
+    Some(out)
+}
+
+fn unpack_zip(
+    src: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<(u64, u64)> {
+    let file = File::open(src).map_err(|e| io_err("打开 zip 失败", e))?;
+    let mut archive =
+        ZipArchive::new(file).map_err(|e| NegError::Io(format!("不是有效的 zip：{e}")))?;
+
+    let mut total = 0u64;
+    for i in 0..archive.len() {
+        if let Ok(e) = archive.by_index_raw(i) {
+            total += e.size();
+        }
+    }
+    progress(0, total.max(1));
+
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    let mut done = 0u64;
+    let mut buf = vec![0u8; 1 << 20];
+
+    for i in 0..archive.len() {
+        let mut entry = match password {
+            Some(pw) => archive
+                .by_index_decrypt(i, pw.as_bytes())
+                .map_err(|e| NegError::Io(format!("打开 zip 条目失败（密码不对？）：{e}")))?,
+            None => archive
+                .by_index(i)
+                .map_err(|e| NegError::Io(format!("打开 zip 条目失败（可能需要密码）：{e}")))?,
+        };
+        let name = entry.name().to_string();
+        let Some(target) = safe_join(out, &name) else {
+            continue;
+        };
+        if entry.is_dir() {
+            fs::create_dir_all(&target).map_err(|e| io_err("创建目录失败", e))?;
+            dirs += 1;
+            continue;
+        }
+        if let Some(parent) = target.parent() {
+            fs::create_dir_all(parent).map_err(|e| io_err("创建目录失败", e))?;
+        }
+        let mut fout = File::create(&target).map_err(|e| io_err("创建文件失败", e))?;
+        loop {
+            let n = entry
+                .read(&mut buf)
+                .map_err(|e| io_err("解压 zip 条目失败", e))?;
+            if n == 0 {
+                break;
+            }
+            fout.write_all(&buf[..n])
+                .map_err(|e| io_err("写入失败", e))?;
+            done += n as u64;
+            progress(done, total.max(1));
+        }
+        files += 1;
+    }
+    Ok((files, dirs))
+}
+
+fn unpack_7z(
+    src: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<(u64, u64)> {
+    progress(0, 1);
+    match password {
+        Some(pw) => {
+            sevenz_rust::decompress_file_with_password(src, out, pw.into())
+                .map_err(|e| NegError::Io(format!("解压 7z 失败（密码不对？）：{e}")))?;
+        }
+        None => {
+            sevenz_rust::decompress_file(src, out)
+                .map_err(|e| NegError::Io(format!("解压 7z 失败（可能需要密码）：{e}")))?;
+        }
+    }
+    let (files, dirs) = count_tree(out);
+    progress(1, 1);
+    Ok((files, dirs))
+}
+
+fn count_tree(root: &Path) -> (u64, u64) {
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    if let Ok(rd) = fs::read_dir(root) {
+        for e in rd.flatten() {
+            let p = e.path();
+            if p.is_dir() {
+                dirs += 1;
+                let (f, d) = count_tree(&p);
+                files += f;
+                dirs += d;
+            } else {
+                files += 1;
+            }
+        }
+    }
+    (files, dirs)
+}
+
+/// 读取计数包装：给不加密的包补上进度上报。
+struct Meter<'a, R: Read> {    inner: R,
+    read: u64,
+    total: u64,
+    cb: &'a mut dyn FnMut(u64, u64),
+}
+
+impl<R: Read> Read for Meter<'_, R> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        let n = self.inner.read(buf)?;
+        self.read += n as u64;
+        (self.cb)(self.read, self.total);
+        Ok(n)
+    }
+}
+
+fn write_file<R: Read>(input: &mut R, out: &Path) -> NegResult<()> {
+    let fout = File::create(out).map_err(|e| io_err(&format!("创建失败 {}", out.display()), e))?;
+    // 大文件走后台写盘：解密、校验和落盘重叠着跑
+    let mut fout = AsyncWriter::new(fout);
+    copy_big(input, &mut fout).map_err(|e| io_err("写入失败", e))?;
+    fout.finish().map_err(|e| io_err("写入失败", e))?;
+    Ok(())
+}
+
+/// 递归收集目录下所有条目，路径统一成 / 分隔，符号链接跳过。
+fn collect_dir(root: &Path) -> NegResult<Vec<Entry>> {
+    let mut out = Vec::new();
+    walk(root, root, &mut out)?;
+    out.sort_by(|a, b| a.rel.cmp(&b.rel));
+    Ok(out)
+}
+
+fn walk(root: &Path, dir: &Path, out: &mut Vec<Entry>) -> NegResult<()> {
+    let mut children: Vec<PathBuf> = fs::read_dir(dir)
+        .map_err(|e| io_err(&format!("读取目录失败 {}", dir.display()), e))?
+        .filter_map(|e| e.ok())
+        .map(|e| e.path())
+        .collect();
+    children.sort();
+
+    for path in children {
+        let meta = fs::symlink_metadata(&path)
+            .map_err(|e| io_err(&format!("读取失败 {}", path.display()), e))?;
+        let kind = meta.file_type();
+        if kind.is_symlink() {
+            continue;
+        }
+        let rel = path
+            .strip_prefix(root)
+            .unwrap_or(&path)
+            .to_string_lossy()
+            .replace('\\', "/");
+        if kind.is_dir() {
+            out.push(Entry {
+                rel,
+                dir: true,
+                size: 0,
+            });
+            walk(root, &path, out)?;
+        } else if kind.is_file() {
+            out.push(Entry {
+                rel,
+                dir: false,
+                size: meta.len(),
+            });
+        }
+    }
+    Ok(())
+}
+
+/// 归档明文总长度：魔数 + 条目数 + 每条元数据 + 文件内容。
+fn archive_size(entries: &[Entry]) -> u64 {
+    let mut total = 8 + 8;
+    for e in entries {
+        total += 1 + 2 + e.rel.len() as u64 + 8;
+        if !e.dir {
+            total += e.size;
+        }
+    }
+    total
+}
+
+fn write_archive<W: Write>(
+    w: &mut W,
+    root: &Path,
+    entries: &[Entry],
+    done: &mut u64,
+    total: u64,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<()> {
+    w.write_all(&ARCHIVE_MAGIC).map_err(|e| io_err("写入归档失败", e))?;
+    w.write_all(&(entries.len() as u64).to_be_bytes())
+        .map_err(|e| io_err("写入归档失败", e))?;
+
+    for e in entries {
+        let name = e.rel.as_bytes();
+        if name.len() > u16::MAX as usize {
+            return Err(NegError::Io(format!("路径太长：{}", e.rel)));
+        }
+        w.write_all(&[u8::from(!e.dir)])
+            .map_err(|e| io_err("写入归档失败", e))?;
+        w.write_all(&(name.len() as u16).to_be_bytes())
+            .map_err(|e| io_err("写入归档失败", e))?;
+        w.write_all(name).map_err(|e| io_err("写入归档失败", e))?;
+        w.write_all(&e.size.to_be_bytes())
+            .map_err(|e| io_err("写入归档失败", e))?;
+    }
+
+    for e in entries.iter().filter(|e| !e.dir) {
+        let path = root.join(&e.rel);
+        let mut fin =
+            File::open(&path).map_err(|err| io_err(&format!("打开失败 {}", path.display()), err))?;
+        copy_progress(&mut fin, w, done, total, progress)
+            .map_err(|err| io_err("写入归档失败", err))?;
+    }
+    Ok(())
+}
+
+fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
+    let mut magic = [0u8; 8];
+    r.read_exact(&mut magic).map_err(|e| io_err("读取归档头失败", e))?;
+    if magic != ARCHIVE_MAGIC {
+        return Err(NegError::Corrupt);
+    }
+    let mut buf8 = [0u8; 8];
+    r.read_exact(&mut buf8).map_err(|e| io_err("读取归档头失败", e))?;
+    let count = u64::from_be_bytes(buf8);
+    if count > 10_000_000 {
+        return Err(NegError::Corrupt);
+    }
+
+    let mut entries = Vec::with_capacity(count as usize);
+    for _ in 0..count {
+        let mut kind = [0u8; 1];
+        r.read_exact(&mut kind).map_err(|e| io_err("读取归档失败", e))?;
+        let mut len_buf = [0u8; 2];
+        r.read_exact(&mut len_buf).map_err(|e| io_err("读取归档失败", e))?;
+        let mut name = vec![0u8; u16::from_be_bytes(len_buf) as usize];
+        r.read_exact(&mut name).map_err(|e| io_err("读取归档失败", e))?;
+        let name = String::from_utf8(name).map_err(|_| NegError::Corrupt)?;
+        let mut size_buf = [0u8; 8];
+        r.read_exact(&mut size_buf).map_err(|e| io_err("读取归档失败", e))?;
+        let size = u64::from_be_bytes(size_buf);
+        let rel = safe_rel(&name).ok_or(NegError::Corrupt)?;
+        entries.push((kind[0] == 0, rel, size));
+    }
+
+    fs::create_dir_all(out_dir)
+        .map_err(|e| io_err(&format!("创建目录失败 {}", out_dir.display()), e))?;
+
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    for (is_dir, rel, size) in entries {
+        let target = out_dir.join(&rel);
+        if is_dir {
+            fs::create_dir_all(&target)
+                .map_err(|e| io_err(&format!("创建目录失败 {}", target.display()), e))?;
+            dirs += 1;
+        } else {
+            if let Some(parent) = target.parent() {
+                fs::create_dir_all(parent)
+                    .map_err(|e| io_err(&format!("创建目录失败 {}", parent.display()), e))?;
+            }
+            let f = File::create(&target)
+                .map_err(|e| io_err(&format!("创建文件失败 {}", target.display()), e))?;
+            let copied = if size >= 4 << 20 {
+                // 大文件：写盘交给后台线程
+                let mut f = AsyncWriter::new(f);
+                let n = copy_big(&mut r.by_ref().take(size), &mut f)
+                    .map_err(|e| io_err("写出文件失败", e))?;
+                f.finish().map_err(|e| io_err("写出文件失败", e))?;
+                n
+            } else {
+                let mut f = BufWriter::with_capacity(1 << 20, f);
+                let n = copy_big(&mut r.by_ref().take(size), &mut f)
+                    .map_err(|e| io_err("写出文件失败", e))?;
+                f.flush().map_err(|e| io_err("写出文件失败", e))?;
+                n
+            };
+            if copied != size {
+                return Err(NegError::Corrupt);
+            }
+            files += 1;
+        }
+    }
+    Ok((files, dirs))
+}
+
+/// 还原相对路径的安全校验：拒绝绝对路径、.. 回溯、盘符与反斜杠。
+fn safe_rel(raw: &str) -> Option<PathBuf> {
+    if raw.is_empty() || raw.len() > 4096 {
+        return None;
+    }
+    let mut path = PathBuf::new();
+    for seg in raw.split('/') {
+        if seg.is_empty() || seg == "." || seg == ".." {
+            return None;
+        }
+        if seg.contains(':') || seg.contains('\\') {
+            return None;
+        }
+        path.push(seg);
+    }
+    if path.as_os_str().is_empty() {
+        return None;
+    }
+    Some(path)
+}
+
+/// 给界面用：统计文件夹里有多少文件、多大。
+pub fn scan_dir(root: &Path) -> NegResult<(u64, u64)> {
+    let entries = collect_dir(root)?;
+    let files = entries.iter().filter(|e| !e.dir).count() as u64;
+    let bytes = entries
+        .iter()
+        .filter(|e| !e.dir)
+        .map(|e| e.size)
+        .sum::<u64>();
+    Ok((files, bytes))
+}
+
+fn stem_of(path: &Path) -> String {
+    path.file_stem()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_else(|| "output".to_string())
+}
+
+fn out_dir_of(src: &Path, out_dir: Option<&Path>) -> PathBuf {
+    out_dir
+        .map(|d| d.to_path_buf())
+        .unwrap_or_else(|| src.parent().unwrap_or(Path::new(".")).to_path_buf())
+}
+
+/// 门的默认输出路径：自解压门用 .exe，数据门用 .engine
+pub fn default_engine_path(src: &Path, out_dir: Option<&Path>, sfx: bool) -> PathBuf {
+    let ext = if sfx { "exe" } else { "engine" };
+    out_dir_of(src, out_dir).join(format!("{}.{ext}", stem_of(src)))
+}
+
+/// 钥匙的默认输出路径：与源同名的 .neg
+pub fn default_key_path(src: &Path, out_dir: Option<&Path>) -> PathBuf {
+    out_dir_of(src, out_dir).join(format!("{}.neg", stem_of(src)))
+}
+
+/// 还原的默认输出路径：去掉 .engine；若名字已被占用就加 _restored
+pub fn default_out_path(engine: &Path, out: Option<&Path>) -> PathBuf {
+    if let Some(p) = out {
+        return p.to_path_buf();
+    }
+    let dir = engine.parent().unwrap_or(Path::new("."));
+    let stem = stem_of(engine);
+    let direct = dir.join(&stem);
+    if !direct.exists() {
+        return direct;
+    }
+    dir.join(format!("{stem}_restored"))
+}
+
+pub fn human_size(n: u64) -> String {
+    const UNITS: [&str; 5] = ["B", "KB", "MB", "GB", "TB"];
+    let mut value = n as f64;
+    let mut unit = 0usize;
+    while value >= 1024.0 && unit < UNITS.len() - 1 {
+        value /= 1024.0;
+        unit += 1;
+    }
+    if unit == 0 {
+        format!("{n} B")
+    } else {
+        format!("{value:.2} {}", UNITS[unit])
+    }
+}
+
+pub fn commas(n: u64) -> String {
+    let s = n.to_string();
+    let mut out = String::with_capacity(s.len() + s.len() / 3);
+    for (i, ch) in s.chars().enumerate() {
+        if i > 0 && (s.len() - i) % 3 == 0 {
+            out.push(',');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+pub fn hex(bytes: &[u8]) -> String {
+    let mut s = String::with_capacity(bytes.len() * 2);
+    for b in bytes {
+        s.push_str(&format!("{b:02x}"));
+    }
+    s
+}

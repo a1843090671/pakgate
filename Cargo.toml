@@ -1,0 +1,40 @@
+[package]
+name = "pakgate"
+version = "0.1.0"
+edition = "2021"
+description = "解压优先的打包工具：单文件双击还原，另有 1KB 钥匙的门（娱乐向，非压缩竞赛）"
+
+[lib]
+name = "pakgate"
+path = "src/lib.rs"
+
+[[bin]]
+name = "pakgate"
+path = "src/bin/pakgate.rs"
+
+[[bin]]
+name = "pakgate-opener"
+path = "src/bin/opener.rs"
+
+[dependencies]
+aes = "0.8"
+blake3 = { version = "1", features = ["rayon"] }
+clap = { version = "4", features = ["derive"] }
+ctr = "0.9"
+eframe = "0.29"
+getrandom = "0.2"
+lz4_flex = "0.11"
+pbkdf2 = "0.12"
+rayon = "1"
+rfd = "0.15"
+sevenz-rust = { version = "0.6", features = ["aes256"] }
+sha2 = "0.10"
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
+zstd = "0.13"
+
+[profile.release]
+opt-level = 3
+lto = true
+codegen-units = 1
+strip = true
+panic = "abort"

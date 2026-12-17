@@ -1,0 +1,3 @@
+[target.x86_64-pc-windows-msvc]
+# 静态链接 C 运行库：让 exe 不依赖 VC++ Redistributable，全新系统也能直接跑
+rustflags = ["-C", "target-feature=+crt-static"]
