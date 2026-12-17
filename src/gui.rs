@@ -46,7 +46,6 @@ struct AskState {
 }
 
 pub struct App {
-    mode: Mode,
     /// 打包源：可以一次拖进来好几个，打成一个包
     srcs: Vec<PathBuf>,
     /// 只要有一个文件夹就是真
@@ -59,7 +58,9 @@ pub struct App {
     legacy: Option<ops::LegacyKind>,
     key_needs_password: bool,
     key_is_dir: bool,
-    password: String,
+    /// 两栏各记各的密码，互不干扰
+    pack_pw: String,
+    unpack_pw: String,
     /// 上锁：产出「门 + 钥匙」；不上锁：产出双击即开的包
     lock: bool,
     sfx: bool,
@@ -90,9 +91,20 @@ pub struct App {
     pwbook_text: String,
     pwbook_path: PathBuf,
     pwbook_saved: String,
+    /// 这一趟是哪一栏在跑
+    job: Option<Mode>,
+    /// 两栏各自的范围，拖拽按落点分派
+    pack_rect: egui::Rect,
+    unpack_rect: egui::Rect,
 }
 
 pub fn run(readonly: bool) -> Result<(), String> {
+    // 完整版两栏要宽一些；只开门的那份一栏就够
+    let (w, h, min_w, min_h) = if readonly {
+        (640.0, 640.0, 520.0, 520.0)
+    } else {
+        (1000.0, 690.0, 880.0, 560.0)
+    };
     let options = eframe::NativeOptions {
         viewport: egui::ViewportBuilder::default()
             .with_title(if readonly {
@@ -100,8 +112,8 @@ pub fn run(readonly: bool) -> Result<(), String> {
             } else {
                 "打包酱"
             })
-            .with_inner_size([520.0, 600.0])
-            .with_min_inner_size([460.0, 500.0])
+            .with_inner_size([w, h])
+            .with_min_inner_size([min_w, min_h])
             .with_window_level(egui::WindowLevel::AlwaysOnTop),
         ..Default::default()
     };
@@ -204,23 +216,15 @@ impl App {
         setup_fonts(&cc.egui_ctx);
         setup_theme(&cc.egui_ctx);
 
-        // 如果自己就是一扇自解压门（或拆分启动器），直接切到还原模式
+        // 如果自己就是一扇自解压门（或拆分启动器），直接把门放进还原栏
         let self_exe = std::env::current_exe().ok();
         let self_pkg = self_exe.as_ref().and_then(|p| ops::resolve_package(p));
         let self_info = self_pkg.as_ref().and_then(|p| ops::sfx_info(p));
         let self_is_sfx = self_info.is_some();
         let self_locked = self_info.map(|i| i.locked).unwrap_or(false);
-        let (mode, engine) = if self_is_sfx {
-            (Mode::Unpack, self_pkg)
-        } else if readonly {
-            // 只读版没有打包能力，默认就是还原
-            (Mode::Unpack, None)
-        } else {
-            (Mode::Pack, None)
-        };
+        let engine = if self_is_sfx { self_pkg } else { None };
 
         let mut app = Self {
-            mode,
             srcs: Vec::new(),
             src_is_dir: false,
             src_files: 0,
@@ -230,7 +234,8 @@ impl App {
             legacy: None,
             key_needs_password: false,
             key_is_dir: false,
-            password: String::new(),
+            pack_pw: String::new(),
+            unpack_pw: String::new(),
             lock: self_locked,
             sfx: true,
             lz4: true,
@@ -256,6 +261,9 @@ impl App {
             },
             pwbook_path: Self::default_pwbook_path(),
             pwbook_saved: String::new(),
+            job: None,
+            pack_rect: egui::Rect::NOTHING,
+            unpack_rect: egui::Rect::NOTHING,
         };
         app.pwbook_saved = app.pwbook_text.clone();
         app
@@ -300,6 +308,7 @@ impl App {
         self.rx = None;
         self.ask_reply = None;
         self.pending_ask = None;
+        self.job = None;
     }
 
     /// F5 / Ctrl+R：把这一趟彻底清空，回到刚打开的样子。
@@ -308,7 +317,8 @@ impl App {
         let was_running = matches!(self.phase, Phase::Running);
         self.rx = None;
         self.reset_result();
-        self.password.clear();
+        self.pack_pw.clear();
+        self.unpack_pw.clear();
         self.srcs.clear();
         self.src_is_dir = false;
         self.src_files = 0;
@@ -326,11 +336,6 @@ impl App {
         self.lz4 = true;
         self.fast = true;
         self.zstd = false;
-        self.mode = if self.self_is_sfx || self.readonly {
-            Mode::Unpack
-        } else {
-            Mode::Pack
-        };
         self.status = if was_running {
             "已重置（刚才那趟不再理会）".to_string()
         } else {
@@ -373,12 +378,12 @@ impl App {
         self.reset_result();
     }
 
-    /// 接收拖进来的文件；打包模式全收下打成一个包，还原模式按 .neg 后缀区分。
-    fn accept(&mut self, paths: Vec<PathBuf>) {
+    /// 接收拖进来的文件：拖到左栏就打成一个包，拖到右栏就按还原处理。
+    fn accept(&mut self, which: Mode, paths: Vec<PathBuf>) {
         if matches!(self.phase, Phase::Running) {
             return;
         }
-        match self.mode {
+        match which {
             Mode::Pack => {
                 let all: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
                 if !all.is_empty() {
@@ -403,7 +408,7 @@ impl App {
                     }
                 }
                 self.refresh_key_flags();
-                self.password.clear();
+                self.unpack_pw.clear();
                 self.reset_result();
             }
         }
@@ -466,8 +471,8 @@ impl App {
         }
     }
 
-    fn start(&mut self, ctx: &egui::Context) {
-        let mode = self.mode;
+    fn start(&mut self, which: Mode, ctx: &egui::Context) {
+        self.job = Some(which);
         let (srcs, engine, key) = (self.srcs.clone(), self.engine.clone(), self.key.clone());
         let legacy = self.legacy;
         let lock = self.lock;
@@ -475,11 +480,15 @@ impl App {
         let lz4 = self.lz4;
         let fast = self.fast;
         let zstd = self.zstd;
-        // 密码：打包时只有上锁才用；解压时只要填了就用
-        let password = if self.password.is_empty() {
+        // 密码：打包只在上锁时用；还原时只要填了就用
+        let typed = match which {
+            Mode::Pack => &self.pack_pw,
+            Mode::Unpack => &self.unpack_pw,
+        };
+        let password = if typed.is_empty() {
             None
         } else {
-            Some(self.password.clone())
+            Some(typed.clone())
         };
         let pack_password = password.clone();
         let auto_deep = self.auto_deep;
@@ -522,7 +531,7 @@ impl App {
                 reply_rx.recv().ok().flatten()
             };
 
-            let result = match mode {
+            let result = match which {
                 Mode::Pack => if srcs.is_empty() {
                     Err("还没有选择要打包的文件或文件夹".to_string())
                 } else {
@@ -722,33 +731,50 @@ impl App {
         ui.add_space(2.0);
         let subtitle = if self.self_is_sfx {
             if self.self_locked {
-                "你打开的是门本身。把 1KB 的钥匙拖进来，门才会开。"
+                "你打开的是门本身。把 1KB 的钥匙拖到右边，门才会开。"
             } else {
-                "你打开的是这个包本身。点「开始还原」就能取回内容。"
+                "你打开的是这个包本身。点右边「开始还原」就能取回内容。"
             }
         } else if self.readonly {
             "把门和 1KB 的钥匙拖进来。"
         } else {
-            "把文件夹拖进来，产出一个双击即开的包。"
+            "左边打包，右边还原；文件拖到哪边就算哪边。"
         };
         ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
-        ui.add_space(14.0);
+        ui.add_space(12.0);
 
-        if !self.readonly {
-            self.mode_row(ui);
+        if self.readonly {
+            // 只读版只有还原，一栏就够
+            self.unpack_rect = ui.available_rect_before_wrap();
+            self.pack_rect = egui::Rect::NOTHING;
+            self.unpack_column(ui);
+        } else {
+            ui.columns(2, |cols| {
+                self.pack_rect = cols[0].max_rect();
+                self.pack_column(&mut cols[0]);
+                self.unpack_rect = cols[1].max_rect();
+                self.unpack_column(&mut cols[1]);
+            });
+
+            // 两个按钮放在同一行，左右对齐，各自对应上面那一栏
             ui.add_space(12.0);
+            let gap = 20.0;
+            let width = ((ui.available_width() - gap) / 2.0).max(120.0);
+            ui.horizontal(|ui| {
+                ui.spacing_mut().item_spacing.x = 0.0;
+                self.action_button(ui, ctx, Mode::Pack, width);
+                ui.add_space(gap);
+                self.action_button(ui, ctx, Mode::Unpack, width);
+            });
         }
-        self.drop_zone(ui);
-        ui.add_space(8.0);
-        self.pick_row(ui);
-        ui.add_space(10.0);
-        self.password_row(ui);
-        self.deep_row(ui);
-        self.pwbook_row(ui);
-        self.sfx_row(ui);
-        ui.add_space(14.0);
-        self.action_row(ui, ctx);
 
+        if self.readonly {
+            ui.add_space(10.0);
+            let width = ui.available_width();
+            self.action_button(ui, ctx, Mode::Unpack, width);
+        }
+
+        ui.add_space(6.0);
         let running = matches!(self.phase, Phase::Running);
         if running || !matches!(self.phase, Phase::Idle) {
             ui.add_space(12.0);
@@ -866,12 +892,7 @@ impl App {
         }
 
         ui.add_space(16.0);
-        let footer = match self.mode {
-            Mode::Pack if !self.lock => {
-                "双击即开的包：对方不需要装任何东西，也不需要钥匙。"
-            }
-            _ => "钥匙丢了，门就打不开。这是设计，不是 bug。",
-        };
+        let footer = "双击即开的包，对方不需要装任何东西；上锁的包丢了钥匙就打不开，这是设计。";
         ui.horizontal(|ui| {
             ui.label(RichText::new(footer).size(11.0).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -889,35 +910,52 @@ impl App {
         });
     }
 
-    fn mode_row(&mut self, ui: &mut egui::Ui) {
+    fn section_header(&self, ui: &mut egui::Ui, title: &str, hint: &str) {
         ui.horizontal(|ui| {
-            for (mode, label) in [(Mode::Pack, "打包"), (Mode::Unpack, "还原")] {
-                let selected = self.mode == mode;
-                let text = RichText::new(label)
-                    .size(13.0)
-                    .color(if selected { ON_ACCENT } else { TEXT });
-                let button = egui::Button::new(text)
-                    .fill(if selected { ACCENT } else { CARD })
-                    .min_size(Vec2::new(76.0, 28.0));
-                if ui.add(button).clicked() && !selected && !matches!(self.phase, Phase::Running)
-                {
-                    self.mode = mode;
-                    self.reset_result();
-                }
-            }
-            ui.add_space(8.0);
-            let hint = match self.mode {
-                Mode::Pack => "文件 / 文件夹 → 解压器 + 钥匙",
-                Mode::Unpack => "解压器 + 钥匙 → 文件 / 文件夹",
-            };
-            ui.label(RichText::new(hint).size(11.5).color(MUTED));
+            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
+            ui.add_space(6.0);
+            ui.label(RichText::new(hint).size(11.0).color(MUTED));
         });
     }
 
-    fn drop_zone(&mut self, ui: &mut egui::Ui) {
-        let hovered = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+    /// 左栏：打包
+    fn pack_column(&mut self, ui: &mut egui::Ui) {
+        self.section_header(ui, "打包", "文件 / 文件夹 → 解压器 + 钥匙");
+        ui.add_space(8.0);
+        self.drop_zone(ui, Mode::Pack);
+        ui.add_space(6.0);
+        self.pick_row(ui, Mode::Pack);
+        ui.add_space(8.0);
+        self.password_row(ui, Mode::Pack);
+        self.sfx_row(ui);
+    }
+
+    /// 右栏：还原
+    fn unpack_column(&mut self, ui: &mut egui::Ui) {
+        self.section_header(ui, "还原", "解压器 + 钥匙 → 文件 / 文件夹");
+        ui.add_space(8.0);
+        self.drop_zone(ui, Mode::Unpack);
+        ui.add_space(6.0);
+        self.pick_row(ui, Mode::Unpack);
+        ui.add_space(8.0);
+        self.password_row(ui, Mode::Unpack);
+        self.deep_row(ui);
+        self.pwbook_row(ui);
+    }
+
+    fn drop_zone(&mut self, ui: &mut egui::Ui, which: Mode) {
+        let hovering = ui.ctx().input(|i| !i.raw.hovered_files.is_empty());
+        let inside = ui
+            .ctx()
+            .pointer_hover_pos()
+            .map(|p| match which {
+                Mode::Pack => self.pack_rect.contains(p),
+                Mode::Unpack => self.unpack_rect.contains(p),
+            })
+            .unwrap_or(false);
+        let hovered = hovering && inside;
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 120.0), egui::Sense::click());
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 118.0), egui::Sense::click());
         let (bg, border) = if hovered {
             (CARD_HOT, ACCENT)
         } else {
@@ -927,7 +965,7 @@ impl App {
         ui.painter()
             .rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, border));
 
-        let (line1, line2) = self.drop_text();
+        let (line1, line2) = self.drop_text(which);
         let center = rect.center();
         ui.painter().text(
             center + Vec2::new(0.0, -14.0),
@@ -948,12 +986,12 @@ impl App {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
         if response.clicked() {
-            self.pick(true);
+            self.pick(which, true);
         }
     }
 
-    fn drop_text(&self) -> (String, String) {
-        match self.mode {
+    fn drop_text(&self, which: Mode) -> (String, String) {
+        match which {
             Mode::Pack => {
                 if self.srcs.is_empty() {
                     (
@@ -1017,12 +1055,12 @@ impl App {
         }
     }
 
-    /// 点拖拽区或下面两个链接都走这里；folder=true 表示选文件夹。
-    fn pick(&mut self, folder: bool) {
+    /// 点拖拽区或下面的链接都走这里；folder=true 表示选文件夹。
+    fn pick(&mut self, which: Mode, folder: bool) {
         if matches!(self.phase, Phase::Running) {
             return;
         }
-        match self.mode {
+        match which {
             Mode::Pack => {
                 if folder {
                     if let Some(path) = rfd::FileDialog::new()
@@ -1043,29 +1081,29 @@ impl App {
                     .set_title("选择解压器、1KB 钥匙，或者 zip / 7z")
                     .pick_files()
                 {
-                    self.accept(files);
+                    self.accept(Mode::Unpack, files);
                 }
             }
         }
     }
 
-    fn pick_row(&mut self, ui: &mut egui::Ui) {
+    fn pick_row(&mut self, ui: &mut egui::Ui, which: Mode) {
         let running = matches!(self.phase, Phase::Running);
         ui.horizontal(|ui| {
             ui.add_enabled_ui(!running, |ui| {
-                match self.mode {
+                match which {
                     Mode::Pack => {
                         if ui
                             .link(RichText::new("选择文件").size(12.0).color(MUTED))
                             .clicked()
                         {
-                            self.pick(false);
+                            self.pick(Mode::Pack, false);
                         }
                         if ui
                             .link(RichText::new("选择文件夹").size(12.0).color(MUTED))
                             .clicked()
                         {
-                            self.pick(true);
+                            self.pick(Mode::Pack, true);
                         }
                     }
                     Mode::Unpack => {
@@ -1073,7 +1111,7 @@ impl App {
                             .link(RichText::new("选择解压器 + 钥匙").size(12.0).color(MUTED))
                             .clicked()
                         {
-                            self.pick(false);
+                            self.pick(Mode::Unpack, false);
                         }
                     }
                 }
@@ -1083,9 +1121,6 @@ impl App {
 
     /// 还原时可选：一路解到底，把套娃拆干净
     fn deep_row(&mut self, ui: &mut egui::Ui) {
-        if self.mode != Mode::Unpack {
-            return;
-        }
         let running = matches!(self.phase, Phase::Running);
         ui.add_space(6.0);
         ui.add_enabled_ui(!running, |ui| {
@@ -1107,9 +1142,6 @@ impl App {
 
     /// 密码本：平时把常用的几个密码存着，解包时自动挨个试
     fn pwbook_row(&mut self, ui: &mut egui::Ui) {
-        if self.mode != Mode::Unpack {
-            return;
-        }
         let count = Self::book_list(&self.pwbook_text).len();
         let title = if count > 0 {
             format!("密码本（{} 个，解包时自动试）", count)
@@ -1144,16 +1176,15 @@ impl App {
             });
     }
 
-    fn password_row(&mut self, ui: &mut egui::Ui) {
+    fn password_row(&mut self, ui: &mut egui::Ui, which: Mode) {
         let running = matches!(self.phase, Phase::Running);
-        let mode = self.mode;
-        match mode {
+        match which {
             Mode::Pack => {
                 ui.horizontal(|ui| {
                     ui.label(RichText::new("密码").size(12.0).color(MUTED));
                     ui.add_enabled(
                         !running,
-                        egui::TextEdit::singleline(&mut self.password)
+                        egui::TextEdit::singleline(&mut self.pack_pw)
                             .password(true)
                             .hint_text(if self.lock {
                                 "留空 = 不加密码；填了 = 光有钥匙也打不开"
@@ -1163,7 +1194,7 @@ impl App {
                             .desired_width(f32::INFINITY),
                     );
                 });
-                if !self.lock && !self.password.is_empty() {
+                if !self.lock && !self.pack_pw.is_empty() {
                     ui.label(
                         RichText::new("这个包会被加密，打开时必须输入密码")
                             .size(11.0)
@@ -1178,7 +1209,7 @@ impl App {
                         ui.label(RichText::new("密码").size(12.0).color(MUTED));
                         ui.add_enabled(
                             !running,
-                            egui::TextEdit::singleline(&mut self.password)
+                            egui::TextEdit::singleline(&mut self.unpack_pw)
                                 .password(true)
                                 .hint_text(format!(
                                     "留空 = 不需要密码；{} 有密码就填这里",
@@ -1209,7 +1240,7 @@ impl App {
                             ui.label(RichText::new("密码").size(12.0).color(ACCENT));
                             ui.add_enabled(
                                 !running,
-                                egui::TextEdit::singleline(&mut self.password)
+                                egui::TextEdit::singleline(&mut self.unpack_pw)
                                     .password(true)
                                     .hint_text("这个包有密码，必须输入才能打开")
                                     .desired_width(f32::INFINITY),
@@ -1233,7 +1264,7 @@ impl App {
                     ui.label(RichText::new("密码").size(12.0).color(ACCENT));
                     ui.add_enabled(
                         !running,
-                        egui::TextEdit::singleline(&mut self.password)
+                        egui::TextEdit::singleline(&mut self.unpack_pw)
                             .password(true)
                             .hint_text("这把钥匙带了密码")
                             .desired_width(f32::INFINITY),
@@ -1245,9 +1276,6 @@ impl App {
 
     /// 打包时可选：把门做成双击可开的自解压 exe
     fn sfx_row(&mut self, ui: &mut egui::Ui) {
-        if self.mode != Mode::Pack {
-            return;
-        }
         let running = matches!(self.phase, Phase::Running);
         ui.add_space(6.0);
         ui.add_enabled_ui(!running, |ui| {
@@ -1348,13 +1376,13 @@ impl App {
         });
     }
 
-    fn action_row(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
+    fn action_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, which: Mode, width: f32) {
         let running = matches!(self.phase, Phase::Running);
-        let password_ok = match self.mode {
+        let password_ok = match which {
             Mode::Pack => true,
-            Mode::Unpack => !self.key_needs_password || !self.password.is_empty(),
+            Mode::Unpack => !self.key_needs_password || !self.unpack_pw.is_empty(),
         };
-        let ready = match self.mode {
+        let ready = match which {
             Mode::Pack => !self.srcs.is_empty(),
             Mode::Unpack => {
                 let info = self.engine.as_ref().and_then(|p| ops::sfx_info(p));
@@ -1366,14 +1394,14 @@ impl App {
                 self.engine.is_some()
                     && (unlocked || self.key.is_some())
                     && (unlocked || password_ok)
-                    && (!plain_needs_password || !self.password.is_empty())
+                    && (!plain_needs_password || !self.unpack_pw.is_empty())
             }
         };
         let enabled = ready && !running;
-        let label = if running {
+        let label = if running && self.job == Some(which) {
             "处理中…"
         } else {
-            match self.mode {
+            match which {
                 Mode::Pack => "开始打包",
                 Mode::Unpack => "开始还原",
             }
@@ -1385,9 +1413,9 @@ impl App {
                 .color(if enabled { ON_ACCENT } else { MUTED }),
         )
         .fill(if enabled { ACCENT } else { CARD })
-        .min_size(Vec2::new(ui.available_width(), 40.0));
+        .min_size(Vec2::new(width, 40.0));
         if ui.add_enabled(enabled, button).clicked() {
-            self.start(ctx);
+            self.start(which, ctx);
         }
     }
 }
@@ -1426,7 +1454,25 @@ impl eframe::App for App {
         if !dropped.is_empty() {
             let paths: Vec<PathBuf> = dropped.into_iter().filter_map(|f| f.path).collect();
             if !paths.is_empty() {
-                self.accept(paths);
+                // 拖到哪一栏就算哪一栏；落在窗口外时按内容猜
+                let hover = ctx.input(|i| i.pointer.hover_pos());
+                let target = hover.and_then(|p| {
+                    if self.unpack_rect.contains(p) {
+                        Some(Mode::Unpack)
+                    } else if self.pack_rect.contains(p) {
+                        Some(Mode::Pack)
+                    } else {
+                        None
+                    }
+                });
+                let which = target.unwrap_or_else(|| {
+                    if paths.iter().any(|p| p.is_dir()) {
+                        Mode::Pack
+                    } else {
+                        Mode::Unpack
+                    }
+                });
+                self.accept(which, paths);
             }
         }
 
