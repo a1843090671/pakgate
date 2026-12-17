@@ -7,7 +7,9 @@ param(
     [Parameter(Mandatory = $true)][string]$AndroidJar,
     [Parameter(Mandatory = $true)][string]$BuildTools,
     [string]$Version = "0.1.1",
-    [int]$VersionCode = 1
+    [int]$VersionCode = 1,
+    [string]$Manifest = "AndroidManifest.xml",
+    [string]$OutName = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -16,7 +18,8 @@ $repo = Split-Path -Parent $root
 $work = Join-Path $root "build"
 $assets = Join-Path $root "assets"
 $outDir = Join-Path $repo "dist"
-$apkName = "pakgate-android-$Version.apk"
+if (-not $OutName) { $OutName = "pakgate-android-$Version.apk" }
+$apkName = $OutName
 
 Write-Host "==> 清理"
 if (Test-Path $work) { Remove-Item -Recurse -Force $work }
@@ -33,7 +36,7 @@ Write-Host "==> 链接资源 + 清单"
 & (Join-Path $BuildTools "aapt2.exe") link `
     -o (Join-Path $work "app-unaligned.apk") `
     -I $AndroidJar `
-    --manifest (Join-Path $root "AndroidManifest.xml") `
+    --manifest (Join-Path $root $Manifest) `
     -A $assets `
     --java (Join-Path $work "gen") `
     --min-sdk-version 29 `
@@ -45,7 +48,9 @@ if ($LASTEXITCODE -ne 0) { throw "aapt2 link 失败" }
 
 Write-Host "==> 编译 Java"
 $sources = @(Get-ChildItem (Join-Path $root "src") -Recurse -Filter *.java | ForEach-Object { $_.FullName })
-$sources += (Join-Path $work "gen\com\pakgate\app\R.java")
+$rjava = Get-ChildItem (Join-Path $work "gen") -Recurse -Filter "R.java" | Select-Object -First 1
+if (-not $rjava) { throw "aapt2 没有生成 R.java" }
+$sources += $rjava.FullName
 & javac -source 11 -target 11 -encoding UTF-8 -nowarn -classpath $AndroidJar -d (Join-Path $work "classes") @sources
 if ($LASTEXITCODE -ne 0) { throw "javac 失败" }
 
@@ -90,6 +95,7 @@ Write-Host "==> 签名"
 $final = Join-Path $outDir $apkName
 & (Join-Path $BuildTools "apksigner.bat") sign --ks $ks --ks-type PKCS12 `
     --ks-key-alias pakgate --ks-pass pass:pakgate --key-pass pass:pakgate `
+    --v1-signing-enabled true --v2-signing-enabled true --v3-signing-enabled true `
     --out $final (Join-Path $work "app-aligned.apk")
 if ($LASTEXITCODE -ne 0) { throw "apksigner 失败" }
 

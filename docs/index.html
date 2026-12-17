@@ -69,11 +69,18 @@ input[type=file]{display:none}
 .field{margin-top:14px}
 .field label{display:block;font-size:13px;font-weight:600;margin-bottom:6px}
 .field .hint{font-weight:400;color:var(--ink-soft);font-size:12px;margin-left:6px}
-input[type=text],input[type=password]{
+input[type=text],input[type=password],select{
   width:100%;padding:12px 14px;font:inherit;font-size:15px;color:var(--ink);
   background:#fbf8f2;border:1px solid var(--line);border-radius:12px;outline:none;
 }
-input[type=text]:focus,input[type=password]:focus{border-color:var(--brand);background:#fff}
+input[type=text]:focus,input[type=password]:focus,select:focus{border-color:var(--brand);background:#fff}
+select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,#8a948e 50%),linear-gradient(135deg,#8a948e 50%,transparent 50%);background-position:calc(100% - 20px) 22px,calc(100% - 14px) 22px;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
+.tabs{display:flex;gap:6px;background:#ece6da;border-radius:14px;padding:4px;margin:0 0 14px}
+.tab{
+  flex:1;border:none;background:transparent;color:var(--ink-soft);font:inherit;font-size:14px;
+  font-weight:600;padding:10px 0;border-radius:11px;cursor:pointer;
+}
+.tab.active{background:var(--card);color:var(--brand-deep);box-shadow:0 1px 3px rgba(30,36,34,.12)}
 .btn{
   display:flex;align-items:center;justify-content:center;gap:8px;width:100%;
   padding:14px 18px;border-radius:14px;border:1px solid transparent;
@@ -122,6 +129,12 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
   </header>
 
   <main>
+    <div class="tabs" id="tabs" hidden>
+      <button class="tab active" id="tabUnpack" type="button">解包</button>
+      <button class="tab" id="tabPack" type="button">打包</button>
+    </div>
+
+    <div id="unpackPane">
     <section class="card">
       <label class="drop" for="pkgInput" id="dropZone">
         <div class="icon">📦</div>
@@ -192,6 +205,62 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
         <button class="btn ghost small" id="errReset" type="button">重新选择</button>
       </div>
     </section>
+    </div>
+
+    <div id="packPane" hidden>
+      <section class="card">
+        <div class="btn-row">
+          <button class="btn ghost" id="pickFolder" type="button">选文件夹</button>
+          <button class="btn ghost" id="pickFiles" type="button">选文件</button>
+        </div>
+        <input type="file" id="packFolderInput" webkitdirectory multiple>
+        <input type="file" id="packFilesInput" multiple>
+        <div class="status" id="packPick">还没选内容。发人建议选整个文件夹。</div>
+      </section>
+
+      <section class="card" id="packOptCard" hidden>
+        <div class="field">
+          <label for="packPw">密码<span class="hint">留空就是「有钥匙、无密码」</span></label>
+          <input type="password" id="packPw" autocomplete="off" placeholder="不设密码就留空">
+        </div>
+        <div class="field">
+          <label for="packComp">压缩</label>
+          <select id="packComp">
+            <option value="fast" selected>极速 LZ4（推荐）</option>
+            <option value="none">不压缩（最快）</option>
+          </select>
+        </div>
+        <div class="btn-row">
+          <button class="btn" id="packBtn" type="button">开始打包</button>
+        </div>
+        <div class="status" id="packNote"></div>
+      </section>
+
+      <section class="card" id="packRunCard" hidden>
+        <div class="progress"><div class="bar" id="packBar"></div></div>
+        <div class="status" id="packStatus">准备中…</div>
+      </section>
+
+      <section class="card" id="packDoneCard" hidden>
+        <ul class="sum">
+          <li><span>数据</span><span id="pdEngine">—</span></li>
+          <li><span>钥匙</span><span id="pdKey">—</span></li>
+          <li><span>内容</span><span id="pdContent">—</span></li>
+          <li><span>用时</span><span id="pdTime">—</span></li>
+        </ul>
+        <div class="btn-row">
+          <button class="btn" id="saveBothBtn" type="button">保存两个文件</button>
+        </div>
+        <div class="btn-row">
+          <button class="btn ghost small" id="saveEngineBtn" type="button">只存数据</button>
+          <button class="btn ghost small" id="saveKeyBtn" type="button">只存钥匙</button>
+        </div>
+        <div class="status" id="pdTip"></div>
+        <div class="btn-row">
+          <button class="btn ghost small" id="packAgainBtn" type="button">再打一个</button>
+        </div>
+      </section>
+    </div>
   </main>
 
   <details>
@@ -206,7 +275,7 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
-    <span id="apkLine">安卓手机可以装 <a href="pakgate-android-0.1.1.apk">打包酱 App</a>，装完离线也能解。<br></span>
+    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.1.apk">只解包版</a> · <a href="pakgate-android-full-0.2.0.apk">完整版（能打包）</a><br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -469,6 +538,165 @@ const PG = (() => {
       default: throw new Error("LZ4 帧的块大小非法");
     }
   }
+  // ---------- BLAKE3（流式，打包时要算整段校验值） ----------
+  // 和 checkOf 用的是同一套压缩函数；这里补上多 chunk 的树形合并。
+  const B3_PARENT = 4;
+
+  function b3WordsToBytes(out) {
+    const bytes = new Uint8Array(32);
+    for (let i = 0; i < 8; i++) {
+      bytes[i * 4] = out[i] & 255;
+      bytes[i * 4 + 1] = (out[i] >>> 8) & 255;
+      bytes[i * 4 + 2] = (out[i] >>> 16) & 255;
+      bytes[i * 4 + 3] = (out[i] >>> 24) & 255;
+    }
+    return bytes;
+  }
+
+  // 一个 chunk（≤1024 字节）最后一个 block 的输出结构
+  function b3ChunkOutput(bytes, chunkIndex) {
+    const n = bytes.length;
+    const nBlocks = Math.max(1, Math.ceil(n / 64));
+    let cv = B3_IV.slice();
+    let last = null;
+    for (let b = 0; b < nBlocks; b++) {
+      const start = b * 64;
+      const len = Math.min(64, n - start);
+      const m = new Uint32Array(16);
+      for (let j = 0; j < len; j++) m[j >> 2] |= bytes[start + j] << ((j & 3) * 8);
+      const flags = (b === 0 ? B3_CHUNK_START : 0) | (b === nBlocks - 1 ? B3_CHUNK_END : 0);
+      if (b === nBlocks - 1) {
+        last = { cv: cv.slice(), m, len, flags, counter: chunkIndex };
+      } else {
+        cv = b3compress(cv, m, chunkIndex, len, flags).slice(0, 8);
+      }
+    }
+    return last;
+  }
+
+  const b3CV = (o) => b3compress(o.cv, o.m, o.counter, o.len, o.flags).slice(0, 8);
+
+  function b3RootBytes(o) {
+    return b3WordsToBytes(b3compress(o.cv, o.m, o.counter, o.len, o.flags | B3_ROOT));
+  }
+
+  function b3ParentOutput(left, right) {
+    const m = new Uint32Array(16);
+    for (let i = 0; i < 8; i++) m[i] = left[i];
+    for (let i = 0; i < 8; i++) m[8 + i] = right[i];
+    return { cv: B3_IV.slice(), m, len: 64, flags: B3_PARENT, counter: 0 };
+  }
+
+  class Blake3 {
+    constructor() {
+      this.done = 0; // 已完成的 chunk 数
+      this.stack = [];
+      this.buf = new Uint8Array(1024);
+      this.len = 0;
+    }
+
+    update(data) {
+      let off = 0;
+      while (off < data.length) {
+        if (this.len === 1024) {
+          // 又来了新数据，说明手上这块不是最后一个 chunk
+          this.pushChunk();
+        }
+        const take = Math.min(1024 - this.len, data.length - off);
+        this.buf.set(data.subarray(off, off + take), this.len);
+        this.len += take;
+        off += take;
+      }
+    }
+
+    pushChunk() {
+      const cv = b3CV(b3ChunkOutput(this.buf, this.done));
+      let total = this.done + 1;
+      let cur = cv;
+      while ((total & 1) === 0) {
+        const left = this.stack.pop();
+        if (!left) throw new Error("blake3 状态异常");
+        cur = b3CV(b3ParentOutput(left, cur));
+        total >>= 1;
+      }
+      this.stack.push(cur);
+      this.done += 1;
+      this.len = 0;
+    }
+
+    digest() {
+      if (this.done === 0) {
+        return b3RootBytes(b3ChunkOutput(this.buf.subarray(0, this.len), 0));
+      }
+      let cur = b3CV(b3ChunkOutput(this.buf.subarray(0, this.len), this.done));
+      while (this.stack.length) {
+        const left = this.stack.pop();
+        if (!this.stack.length) return b3RootBytes(b3ParentOutput(left, cur));
+        cur = b3CV(b3ParentOutput(left, cur));
+      }
+      throw new Error("blake3 收尾异常");
+    }
+  }
+
+  // ---------- LZ4 块压缩（和 lz4_flex::block 兼容的 raw block） ----------
+  function lz4CompressBlock(src) {
+    const n = src.length;
+    const dst = new Uint8Array(n + Math.ceil(n / 255) + 32);
+    let dp = 0;
+    let anchor = 0;
+    let i = 0;
+    const table = new Int32Array(1 << 14).fill(-1);
+    const limit = n - 12;
+    const writeLen = (len) => {
+      while (len >= 255) {
+        dst[dp++] = 255;
+        len -= 255;
+      }
+      dst[dp++] = len;
+    };
+    while (i < limit) {
+      const v =
+        (src[i] | (src[i + 1] << 8) | (src[i + 2] << 16) | (src[i + 3] << 24)) >>> 0;
+      const h = (Math.imul(v, 2654435761) >>> 18) & 0x3fff;
+      const ref = table[h];
+      table[h] = i;
+      if (
+        ref >= 0 &&
+        i - ref <= 0xffff &&
+        src[ref] === src[i] &&
+        src[ref + 1] === src[i + 1] &&
+        src[ref + 2] === src[i + 2] &&
+        src[ref + 3] === src[i + 3]
+      ) {
+        const maxLen = n - 5 - i;
+        let len = 4;
+        while (len < maxLen && src[ref + len] === src[i + len]) len++;
+        const lit = i - anchor;
+        const ml = len - 4;
+        const tokenPos = dp++;
+        dst[tokenPos] = ((lit < 15 ? lit : 15) << 4) | (ml < 15 ? ml : 15);
+        if (lit >= 15) writeLen(lit - 15);
+        dst.set(src.subarray(anchor, i), dp);
+        dp += lit;
+        const off = i - ref;
+        dst[dp++] = off & 255;
+        dst[dp++] = (off >> 8) & 255;
+        if (ml >= 15) writeLen(ml - 15);
+        i += len;
+        anchor = i;
+      } else {
+        i++;
+      }
+    }
+    const lit = n - anchor;
+    const tokenPos = dp++;
+    dst[tokenPos] = (lit < 15 ? lit : 15) << 4;
+    if (lit >= 15) writeLen(lit - 15);
+    dst.set(src.subarray(anchor), dp);
+    dp += lit;
+    return dst.subarray(0, dp);
+  }
+
   // ---------- 顺序读取 + 按需解密 ----------
   async function readSlice(file, start, end) {
     const blob = file.slice(start, end);
@@ -1166,6 +1394,202 @@ const PG = (() => {
       elapsed: Date.now() - t0,
     };
   }
+  // ---------- 打包（手机上只出「上锁包」：.engine + .neg） ----------
+  function archiveSize(entries) {
+    let total = 16;
+    for (const e of entries) {
+      total += 3 + te.encode(e.path).length + 8 + (e.dir ? 0 : e.size);
+    }
+    return total;
+  }
+
+  function buildArchiveHeader(entries) {
+    const parts = [te.encode(ARCHIVE_MAGIC), be64(entries.length)];
+    for (const e of entries) {
+      const name = te.encode(e.path);
+      if (name.length > 65535) throw new Error("路径太长：" + e.path);
+      parts.push(new Uint8Array([e.dir ? 0 : 1]), be16(name.length), name);
+      parts.push(be64(e.dir ? 0 : e.size));
+    }
+    return cat(parts);
+  }
+
+  function buildKeyBytes(k) {
+    const buf = new Uint8Array(KEY_SIZE);
+    buf.set(te.encode(KEY_MAGIC), 0);
+    buf.set(be32(4), 8);
+    buf.set(be32(k.flags), 12);
+    buf.set(be32(DEFAULT_BLOCK), 16);
+    buf.set(be64(k.size), 20);
+    buf.set(be32(k.iter), 28);
+    buf.set(k.salt, 32);
+    buf.set(k.check, 48);
+    buf.set(k.seed, 64);
+    buf.set(k.digest, 96);
+    buf.set(be64(k.plainSize), 128);
+    const filler = new Uint8Array(KEY_SIZE - 160);
+    crypto.getRandomValues(filler);
+    buf.set(filler, 160);
+    return buf;
+  }
+
+  // 压缩 + 加密 + 校验值：写进去的是明文，吐出来的是可以直接落盘的密文
+  class PackSink {
+    constructor(key, lz4) {
+      this.key = key;
+      this.lz4 = lz4;
+      this.parts = [];
+      this.total = 0;
+      this.hasher = new Blake3();
+      this.plain = lz4 ? new Uint8Array(DEFAULT_BLOCK) : null;
+      this.plainLen = 0;
+      this.cipher = new Uint8Array(DEFAULT_BLOCK);
+      this.cipherLen = 0;
+      this.blockIndex = 0;
+    }
+
+    async write(bytes) {
+      if (!this.lz4) {
+        this.hasher.update(bytes);
+        await this.feedCipher(bytes);
+        return;
+      }
+      let off = 0;
+      while (off < bytes.length) {
+        const take = Math.min(DEFAULT_BLOCK - this.plainLen, bytes.length - off);
+        this.plain.set(bytes.subarray(off, off + take), this.plainLen);
+        this.plainLen += take;
+        off += take;
+        if (this.plainLen === DEFAULT_BLOCK) await this.flushChunk();
+      }
+    }
+
+    async flushChunk() {
+      const len = this.plainLen;
+      const plain = this.plain.subarray(0, len);
+      let rec;
+      if (len === 0) {
+        rec = new Uint8Array(8);
+      } else {
+        const comp = lz4CompressBlock(plain);
+        if (comp.length < len) {
+          rec = cat([be32(comp.length), be32(len), comp]);
+        } else {
+          // 压不动就别硬压：clen 写 0，直接放原文
+          rec = cat([be32(0), be32(len), plain]);
+        }
+      }
+      this.hasher.update(rec);
+      await this.feedCipher(rec);
+      this.plainLen = 0;
+    }
+
+    async feedCipher(bytes) {
+      let off = 0;
+      while (off < bytes.length) {
+        const take = Math.min(DEFAULT_BLOCK - this.cipherLen, bytes.length - off);
+        this.cipher.set(bytes.subarray(off, off + take), this.cipherLen);
+        this.cipherLen += take;
+        off += take;
+        if (this.cipherLen === DEFAULT_BLOCK) await this.flushCipher();
+      }
+    }
+
+    async flushCipher() {
+      if (this.cipherLen === 0) return;
+      const data = this.cipher.subarray(0, this.cipherLen);
+      const iv = new Uint8Array(16);
+      iv.set(be64(this.blockIndex), 0);
+      const enc = await crypto.subtle.encrypt(
+        { name: "AES-CTR", counter: iv, length: 128 },
+        this.key,
+        data
+      );
+      const out = new Uint8Array(enc);
+      this.parts.push(out);
+      this.total += out.length;
+      this.blockIndex++;
+      this.cipherLen = 0;
+    }
+
+    async finish() {
+      if (this.lz4) await this.flushChunk();
+      await this.flushCipher();
+    }
+  }
+
+  async function packEngine(opts) {
+    const { entries, readFile, password, lz4, onProgress } = opts;
+    const t0 = Date.now();
+    if (!entries || !entries.length) throw new Error("没有要打包的东西");
+    const plainSize = archiveSize(entries);
+    if (plainSize > MAX_OUTPUT) throw new Error("内容太大，手机内存扛不住（建议 1GB 以内）");
+    const dirs = entries.filter((e) => e.dir).length;
+    const files = entries.length - dirs;
+
+    let flags = K_DIR;
+    let seed, salt, iter;
+    if (password) {
+      flags |= K_PASSWORD;
+      salt = new Uint8Array(16);
+      crypto.getRandomValues(salt);
+      iter = 200000;
+      seed = await deriveSeed(password, salt, iter);
+    } else {
+      salt = new Uint8Array(16);
+      iter = 0;
+      seed = new Uint8Array(32);
+      crypto.getRandomValues(seed);
+    }
+    if (lz4) flags |= K_LZ4 | K_CHUNKED;
+    const check = checkOf(seed);
+    const key = await crypto.subtle.importKey("raw", seed, { name: "AES-CTR" }, false, ["encrypt"]);
+
+    const sink = new PackSink(key, lz4);
+    await sink.write(buildArchiveHeader(entries));
+
+    let done = 0;
+    const PIECE = 1 << 20;
+    for (const e of entries) {
+      if (e.dir) continue;
+      let off = 0;
+      while (off < e.size) {
+        const take = Math.min(PIECE, e.size - off);
+        const bytes = await readFile(e, off, take);
+        if (!bytes || bytes.length === 0) throw new Error("读不到文件：" + e.path);
+        const usable = Math.min(bytes.length, e.size - off);
+        await sink.write(bytes.subarray(0, usable));
+        off += usable;
+        done += usable;
+        if (onProgress) onProgress(done, plainSize);
+      }
+      if (e.size === 0 && onProgress) onProgress(done, plainSize);
+    }
+    await sink.finish();
+
+    const digest = sink.hasher.digest();
+    const keyBytes = buildKeyBytes({
+      flags,
+      size: sink.total,
+      plainSize,
+      iter,
+      salt,
+      check,
+      seed,
+      digest,
+    });
+    return {
+      keyBytes,
+      parts: sink.parts,
+      size: sink.total,
+      plainSize,
+      files,
+      dirs,
+      digest,
+      elapsed: Date.now() - t0,
+    };
+  }
+
   return {
     SFX_MAGIC, KEY_MAGIC, ARCHIVE_MAGIC, DEFAULT_BLOCK, MAX_OUTPUT,
     u16, u32, u32le, u64, u64le, ascii, be16, be32, be64, le32, cat,
@@ -1173,6 +1597,8 @@ const PG = (() => {
     lz4DecodeBlock, lz4DetectMaxBlock, cleanName, ZipWriter,
     readFooter, openPackage, findKeyFile, infoFromKey, describe, parseKey,
     readWhole, deriveSeed, seedFromKey, seedFromPassword, baseName, unpack,
+    Blake3, lz4CompressBlock, archiveSize, buildArchiveHeader, buildKeyBytes,
+    PackSink, packEngine, readSlice,
     RawSource, ByteReader, ChunkSource, FrameSource, readArchiveHeader, readAll,
   };
 })();
@@ -1215,6 +1641,34 @@ const PG = (() => {
     openRow: $("openRow"),
     openBtn: $("openBtn"),
     againBtn: $("againBtn"),
+    tabs: $("tabs"),
+    tabUnpack: $("tabUnpack"),
+    tabPack: $("tabPack"),
+    unpackPane: $("unpackPane"),
+    packPane: $("packPane"),
+    pickFolder: $("pickFolder"),
+    pickFiles: $("pickFiles"),
+    packFolderInput: $("packFolderInput"),
+    packFilesInput: $("packFilesInput"),
+    packPick: $("packPick"),
+    packOptCard: $("packOptCard"),
+    packPw: $("packPw"),
+    packComp: $("packComp"),
+    packBtn: $("packBtn"),
+    packNote: $("packNote"),
+    packRunCard: $("packRunCard"),
+    packBar: $("packBar"),
+    packStatus: $("packStatus"),
+    packDoneCard: $("packDoneCard"),
+    pdEngine: $("pdEngine"),
+    pdKey: $("pdKey"),
+    pdContent: $("pdContent"),
+    pdTime: $("pdTime"),
+    pdTip: $("pdTip"),
+    saveBothBtn: $("saveBothBtn"),
+    saveEngineBtn: $("saveEngineBtn"),
+    saveKeyBtn: $("saveKeyBtn"),
+    packAgainBtn: $("packAgainBtn"),
     errCard: $("errCard"),
     errText: $("errText"),
     errReset: $("errReset"),
@@ -1609,11 +2063,348 @@ const PG = (() => {
     if (files && files.length) inspect(files);
   });
 
+  // ---------- 打包 ----------
+  const pk = { entries: null, readFile: null, rootName: "", result: null, engineName: "", keyName: "" };
+
+  function packSupported() {
+    if (/[?&]pack=1/.test(location.search)) return true;
+    return (
+      hasApp() &&
+      typeof window.PGAndroid.features === "function" &&
+      String(window.PGAndroid.features()).indexOf("pack") >= 0
+    );
+  }
+
+  function switchTab(which) {
+    el.tabUnpack.classList.toggle("active", which === "unpack");
+    el.tabPack.classList.toggle("active", which === "pack");
+    el.unpackPane.hidden = which !== "unpack";
+    el.packPane.hidden = which !== "pack";
+    window.scrollTo({ top: 0, behavior: "smooth" });
+  }
+
+  function sortEntries(list) {
+    list.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
+    return list;
+  }
+
+  function entriesFromFiles(files, stripRoot) {
+    const out = [];
+    const dirs = new Set();
+    let root = "";
+    for (const f of files) {
+      const rel = String(f.webkitRelativePath || f.name).replace(/\\/g, "/");
+      const segs = rel.split("/").filter(Boolean);
+      if (stripRoot && segs.length > 1) {
+        if (!root) root = segs[0];
+        segs.shift();
+      }
+      const path = segs.join("/");
+      if (!path) continue;
+      for (let i = 1; i < segs.length; i++) dirs.add(segs.slice(0, i).join("/"));
+      out.push({ path, size: f.size, dir: false, file: f });
+    }
+    for (const d of dirs) {
+      if (!out.some((e) => e.path === d)) out.push({ path: d, size: 0, dir: true });
+    }
+    sortEntries(out);
+    return { entries: out, root: root || "pakgate" };
+  }
+
+  function webReader() {
+    return async (e, off, len) => PG.readSlice(e.file, off, off + len);
+  }
+
+  function b64ToBytes(s) {
+    const bin = atob(s);
+    const out = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) out[i] = bin.charCodeAt(i);
+    return out;
+  }
+
+  function appReader() {
+    const cache = new Map();
+    return async (e, off, len) => {
+      let st = cache.get(e.path);
+      if (!st) {
+        const token = window.PGAndroid.openRead(e.uri);
+        if (!token) throw new Error("读不了：" + e.path);
+        st = { token, pos: 0 };
+        cache.set(e.path, st);
+      }
+      if (off !== st.pos) throw new Error("读取顺序异常：" + e.path);
+      const ask = Math.min(len, 1 << 20);
+      const b64 = window.PGAndroid.readChunk(st.token, ask);
+      if (!b64) {
+        window.PGAndroid.closeRead(st.token);
+        cache.delete(e.path);
+        throw new Error("读不了：" + e.path + "（可能是云盘占位文件）");
+      }
+      const bytes = b64ToBytes(b64);
+      st.pos += bytes.length;
+      if (st.pos >= e.size) {
+        window.PGAndroid.closeRead(st.token);
+        cache.delete(e.path);
+      }
+      return bytes;
+    };
+  }
+
+  function showPackSelection() {
+    const files = pk.entries.filter((e) => !e.dir);
+    const total = files.reduce((n, e) => n + e.size, 0);
+    el.packPick.textContent = "已选「" + pk.rootName + "」：" + files.length + " 个文件，共 " + human(total);
+    el.packOptCard.hidden = false;
+    el.packDoneCard.hidden = true;
+    el.packRunCard.hidden = true;
+    el.packNote.textContent =
+      total > 1.5 * 1024 * 1024 * 1024 ? "超过 1.5GB 了，手机内存可能扛不住，建议分几次打" : "";
+    el.packBtn.disabled = false;
+  }
+
+  // 安卓 App 里：把任意分片写进「下载/pakgate」
+  async function savePartsViaApp(parts, totalSize, name, mime, onTick) {
+    const token = window.PGAndroid.saveStart(name, mime);
+    if (!token) throw new Error("应用没能创建文件");
+    try {
+      const CHUNK = 256 * 1024;
+      const buf = new Uint8Array(CHUNK);
+      let fill = 0;
+      let sent = 0;
+      let painted = 0;
+      const flush = () => {
+        if (!fill) return;
+        if (!window.PGAndroid.saveChunk(token, toBase64(buf.subarray(0, fill)))) {
+          throw new Error("写入失败");
+        }
+        sent += fill;
+        fill = 0;
+        if (onTick && Date.now() - painted > 150) {
+          painted = Date.now();
+          onTick(sent, totalSize || sent);
+        }
+      };
+      for (const part of parts) {
+        let off = 0;
+        while (off < part.length) {
+          const take = Math.min(CHUNK - fill, part.length - off);
+          buf.set(part.subarray(off, off + take), fill);
+          fill += take;
+          off += take;
+          if (fill === CHUNK) {
+            flush();
+            await new Promise((r) => setTimeout(r, 0));
+          }
+        }
+      }
+      flush();
+      const uri = window.PGAndroid.saveEnd(token);
+      if (!uri) throw new Error("保存失败");
+      return uri;
+    } catch (e) {
+      try {
+        window.PGAndroid.saveAbort(token);
+      } catch (ignored) {
+        /* 原生侧已经收尾 */
+      }
+      throw e;
+    }
+  }
+
+  function downloadParts(parts, name, mime) {
+    const blob = new Blob(parts, { type: mime });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = name;
+    a.rel = "noopener";
+    document.body.appendChild(a);
+    a.click();
+    setTimeout(() => a.remove(), 1500);
+    setTimeout(() => URL.revokeObjectURL(url), 60000);
+  }
+
+  async function startPack() {
+    if (!pk.entries || !pk.readFile || st.busy) return;
+    st.busy = true;
+    el.packOptCard.hidden = true;
+    el.packRunCard.hidden = false;
+    el.packDoneCard.hidden = true;
+    el.packBar.style.width = "0%";
+    el.packStatus.className = "status";
+    el.packStatus.textContent = "准备中…";
+    const t0 = Date.now();
+    try {
+      const res = await PG.packEngine({
+        entries: pk.entries,
+        readFile: pk.readFile,
+        password: el.packPw.value,
+        lz4: el.packComp.value === "fast",
+        onProgress: (done, total) => {
+          const pct = total ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+          el.packBar.style.width = pct + "%";
+          el.packStatus.textContent =
+            "正在打包 " + pct + "% · " + human(done) + " / " + human(total);
+        },
+      });
+      pk.result = res;
+      const base = (pk.rootName || "pakgate").replace(/[\\/:*?"<>|]/g, "_") || "pakgate";
+      pk.engineName = base + ".engine";
+      pk.keyName = base + ".neg";
+      el.packBar.style.width = "100%";
+      el.packRunCard.hidden = true;
+      el.packDoneCard.hidden = false;
+      el.pdEngine.textContent = pk.engineName + " · " + human(res.size);
+      el.pdKey.textContent = pk.keyName + " · 1 KB";
+      el.pdContent.textContent = res.files + " 个文件 / " + res.dirs + " 个目录";
+      const ms = Date.now() - t0;
+      el.pdTime.textContent = (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " 秒";
+      el.pdTip.className = "status";
+      el.pdTip.textContent =
+        "打好了。两个文件要一起发：数据离了钥匙打不开，钥匙离了数据也没用。";
+      el.packDoneCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
+    } catch (e) {
+      el.packRunCard.hidden = true;
+      el.packOptCard.hidden = false;
+      el.packStatus.textContent = "";
+      el.packNote.className = "status err";
+      el.packNote.textContent = "打包失败：" + (e && e.message ? e.message : e);
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  async function savePack(which) {
+    const res = pk.result;
+    if (!res) return;
+    const items = [];
+    if (which !== "key") {
+      items.push({ name: pk.engineName, parts: res.parts, size: res.size });
+    }
+    if (which !== "engine") {
+      items.push({ name: pk.keyName, parts: [res.keyBytes], size: res.keyBytes.length });
+    }
+    el.pdTip.className = "status";
+    if (hasApp()) {
+      try {
+        for (const it of items) {
+          el.pdTip.textContent = "正在保存 " + it.name + "…";
+          await savePartsViaApp(it.parts, it.size, it.name, "application/octet-stream", (sent, total) => {
+            el.pdTip.textContent = "正在保存 " + it.name + " · " + human(sent) + " / " + human(total);
+          });
+        }
+        el.pdTip.className = "status ok";
+        el.pdTip.textContent = "都存到「下载/pakgate」了。发的时候两个一起发。";
+      } catch (e) {
+        el.pdTip.className = "status err";
+        el.pdTip.textContent = "保存失败：" + (e.message || e);
+      }
+      return;
+    }
+    try {
+      for (const it of items) {
+        downloadParts(it.parts, it.name, "application/octet-stream");
+        await new Promise((r) => setTimeout(r, 400));
+      }
+      el.pdTip.className = "status ok";
+      el.pdTip.textContent = "两个文件都已交给浏览器下载。没弹出来就把「只存数据」「只存钥匙」各点一次。";
+    } catch (e) {
+      el.pdTip.className = "status err";
+      el.pdTip.textContent = "下载失败：" + (e.message || e);
+    }
+  }
+
+  function resetPack() {
+    pk.entries = null;
+    pk.readFile = null;
+    pk.result = null;
+    pk.rootName = "";
+    el.packPick.textContent = "还没选内容。发人建议选整个文件夹。";
+    el.packOptCard.hidden = true;
+    el.packRunCard.hidden = true;
+    el.packDoneCard.hidden = true;
+    el.packPw.value = "";
+    el.packComp.value = "fast";
+    el.packNote.textContent = "";
+    el.packNote.className = "status";
+    el.packFolderInput.value = "";
+    el.packFilesInput.value = "";
+    el.packBar.style.width = "0%";
+    el.packBtn.disabled = false;
+  }
+
+  el.pickFolder.addEventListener("click", () => {
+    if (hasApp() && typeof window.PGAndroid.pickFolder === "function") {
+      el.packPick.textContent = "正在读取文件夹…";
+      window.__pgFolderResult = (json) => {
+        try {
+          const data = JSON.parse(json);
+          if (data.error) throw new Error(data.error);
+          const list = data.files.map((f) => ({
+            path: f.path.replace(/\/+$/, ""),
+            size: f.size,
+            dir: !!f.dir,
+            uri: f.uri,
+          }));
+          if (!list.length) throw new Error("这个文件夹是空的");
+          pk.entries = sortEntries(list);
+          pk.rootName = data.name || "pakgate";
+          pk.readFile = appReader();
+          showPackSelection();
+        } catch (e) {
+          el.packPick.textContent = "读文件夹失败：" + (e.message || e);
+          el.packOptCard.hidden = true;
+        }
+      };
+      window.PGAndroid.pickFolder();
+      return;
+    }
+    el.packFolderInput.click();
+  });
+
+  el.pickFiles.addEventListener("click", () => el.packFilesInput.click());
+
+  el.packFolderInput.addEventListener("change", () => {
+    const files = Array.from(el.packFolderInput.files || []);
+    if (!files.length) return;
+    const built = entriesFromFiles(files, true);
+    if (!built.entries.length) {
+      el.packPick.textContent = "这个文件夹里没有文件";
+      return;
+    }
+    pk.entries = built.entries;
+    pk.rootName = built.root;
+    pk.readFile = webReader();
+    showPackSelection();
+  });
+
+  el.packFilesInput.addEventListener("change", () => {
+    const files = Array.from(el.packFilesInput.files || []);
+    if (!files.length) return;
+    const built = entriesFromFiles(files, false);
+    pk.entries = built.entries;
+    pk.rootName = files.length === 1 ? files[0].name.replace(/\.[^.]+$/, "") : "pakgate";
+    pk.readFile = webReader();
+    showPackSelection();
+  });
+
+  el.packBtn.addEventListener("click", startPack);
+  el.saveBothBtn.addEventListener("click", () => savePack("both"));
+  el.saveEngineBtn.addEventListener("click", () => savePack("engine"));
+  el.saveKeyBtn.addEventListener("click", () => savePack("key"));
+  el.packAgainBtn.addEventListener("click", resetPack);
+  el.tabUnpack.addEventListener("click", () => switchTab("unpack"));
+  el.tabPack.addEventListener("click", () => switchTab("pack"));
+
   // 测试和调试用：核心逻辑对外暴露一份
   window.__pakgate = PG;
   if (hasApp()) {
     const line = $("apkLine");
     if (line) line.hidden = true;
+  }
+  if (packSupported()) {
+    el.tabs.hidden = false;
+    switchTab("unpack");
   }
   el.unpackBtn.disabled = true;
 })();

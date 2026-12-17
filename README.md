@@ -68,6 +68,15 @@
 - 源码在 [`android/`](android/)，`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio
 - 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
 
+**完整版（能打包）**：[pakgate-android-full-0.2.0.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.0.apk)
+
+包名是 `com.pakgate.full`，和上面那个可以同时装。多出来的能力：
+
+- 选一个文件夹（或几个文件）→ 直接打成 **`.engine` + `.neg`** 一对，可选密码、可选极速 LZ4
+- 打包全程在手机上算（BLAKE3 校验值、LZ4、AES-CTR），产物和电脑打的格式完全一致，电脑上的 pakgate 能解
+- 手机上不出「双击即开」的 `.exe`（那需要 Windows 启动器）；zstd 也只在电脑上打
+- 浏览器里也能用这套打包逻辑：打开网页加个 `?pack=1` 就会出现「打包」页，产物一样
+
 ## 为什么做这个
 
 解压慢很折磨人：几十 GB 的包，进度条爬一晚上，醒来发现还卡在 93%。

@@ -5,10 +5,12 @@ package com.pakgate.app;
 import android.app.Activity;
 import android.content.ContentValues;
 import android.content.Intent;
+import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
 import android.os.Bundle;
 import android.os.Environment;
+import android.provider.DocumentsContract;
 import android.provider.MediaStore;
 import android.util.Base64;
 import android.view.ViewGroup;
@@ -22,15 +24,20 @@ import android.webkit.WebView;
 import android.webkit.WebViewClient;
 import android.widget.Toast;
 
+import org.json.JSONArray;
+import org.json.JSONObject;
+
 import java.io.ByteArrayInputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.Arrays;
 import java.util.HashMap;
 import java.util.Map;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK = 1001;
+    private static final int REQ_TREE = 1002;
     private static final String LOCAL_HOST = "appassets.local";
 
     private WebView web;
@@ -44,6 +51,10 @@ public class MainActivity extends Activity {
 
     private final Map<String, SaveJob> jobs = new HashMap<>();
     private int seq = 0;
+
+    // 打包时按顺序读文件：每个文件一个流，读完就关
+    private final Map<String, InputStream> readers = new HashMap<>();
+    private int readerSeq = 0;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -126,6 +137,30 @@ public class MainActivity extends Activity {
 
     @Override
     protected void onActivityResult(int req, int res, Intent data) {
+        if (req == REQ_TREE) {
+            if (res == RESULT_OK && data != null && data.getData() != null) {
+                final Uri tree = data.getData();
+                new Thread(() -> {
+                    final String json = listTree(tree);
+                    runOnUiThread(() -> {
+                        if (web != null) {
+                            web.evaluateJavascript(
+                                    "window.__pgFolderResult && window.__pgFolderResult(" +
+                                            JSONObject.quote(json) + ")", null);
+                        }
+                    });
+                }).start();
+            } else {
+                runOnUiThread(() -> {
+                    if (web != null) {
+                        web.evaluateJavascript(
+                                "window.__pgFolderResult && window.__pgFolderResult('{\"error\":\"没选文件夹\"}')",
+                                null);
+                    }
+                });
+            }
+            return;
+        }
         if (req != REQ_PICK) {
             super.onActivityResult(req, res, data);
             return;
@@ -148,6 +183,74 @@ public class MainActivity extends Activity {
         }
     }
 
+    // 把选中的文件夹整个列出来（含空目录），交给页面去打包
+    private String listTree(Uri tree) {
+        JSONObject out = new JSONObject();
+        try {
+            String name = "pakgate";
+            Cursor c = getContentResolver().query(tree,
+                    new String[]{DocumentsContract.Document.COLUMN_DISPLAY_NAME}, null, null, null);
+            if (c != null) {
+                try {
+                    if (c.moveToFirst() && !c.isNull(0)) name = c.getString(0);
+                } finally {
+                    c.close();
+                }
+            }
+            JSONArray files = new JSONArray();
+            walkTree(tree, DocumentsContract.getTreeDocumentId(tree), "", files, 0);
+            out.put("name", name);
+            out.put("files", files);
+        } catch (Exception e) {
+            try {
+                out.put("error", e.toString());
+            } catch (Exception ignored) {
+            }
+        }
+        return out.toString();
+    }
+
+    private void walkTree(Uri tree, String docId, String prefix, JSONArray out, int depth)
+            throws Exception {
+        if (depth > 32) return;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] cols = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+                DocumentsContract.Document.COLUMN_SIZE,
+        };
+        Cursor c = getContentResolver().query(children, cols, null, null, null);
+        if (c == null) return;
+        try {
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                long size = c.isNull(3) ? -1 : c.getLong(3);
+                String path = prefix.isEmpty() ? name : prefix + "/" + name;
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    JSONObject d = new JSONObject();
+                    d.put("path", path);
+                    d.put("dir", true);
+                    d.put("size", 0);
+                    out.put(d);
+                    walkTree(tree, id, path, out, depth + 1);
+                } else if (size >= 0) {
+                    JSONObject f = new JSONObject();
+                    f.put("path", path);
+                    f.put("dir", false);
+                    f.put("size", size);
+                    f.put("uri", DocumentsContract.buildDocumentUriUsingTree(tree, id).toString());
+                    out.put(f);
+                }
+                if (out.length() > 50000) return;
+            }
+        } finally {
+            c.close();
+        }
+    }
+
     @Override
     public void onBackPressed() {
         finish();
@@ -162,6 +265,13 @@ public class MainActivity extends Activity {
             }
         }
         jobs.clear();
+        for (InputStream in : readers.values()) {
+            try {
+                in.close();
+            } catch (Exception ignored) {
+            }
+        }
+        readers.clear();
         if (web != null) {
             ViewGroup parent = (ViewGroup) web.getParent();
             if (parent != null) parent.removeView(web);
@@ -176,6 +286,69 @@ public class MainActivity extends Activity {
         @JavascriptInterface
         public String version() {
             return "1";
+        }
+
+        // 页面靠这个决定要不要显示「打包」页
+        @JavascriptInterface
+        public String features() {
+            return "unpack,pack";
+        }
+
+        @JavascriptInterface
+        public void pickFolder() {
+            runOnUiThread(() -> {
+                Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
+                i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
+                try {
+                    startActivityForResult(i, REQ_TREE);
+                } catch (Exception e) {
+                    Toast.makeText(MainActivity.this, "打不开文件夹选择器", Toast.LENGTH_SHORT).show();
+                }
+            });
+        }
+
+        @JavascriptInterface
+        public String openRead(String uri) {
+            try {
+                InputStream in = getContentResolver().openInputStream(Uri.parse(uri));
+                if (in == null) return "";
+                String token = "r" + (++readerSeq);
+                readers.put(token, in);
+                return token;
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String readChunk(String token, int len) {
+            InputStream in = readers.get(token);
+            if (in == null) return "";
+            try {
+                byte[] buf = new byte[len];
+                int got = 0;
+                while (got < len) {
+                    int n = in.read(buf, got, len - got);
+                    if (n <= 0) break;
+                    got += n;
+                }
+                if (got <= 0) return "";
+                return Base64.encodeToString(
+                        got == len ? buf : Arrays.copyOf(buf, got), Base64.NO_WRAP);
+            } catch (Exception e) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public void closeRead(String token) {
+            InputStream in = readers.remove(token);
+            if (in != null) {
+                try {
+                    in.close();
+                } catch (Exception ignored) {
+                }
+            }
         }
 
         @JavascriptInterface
