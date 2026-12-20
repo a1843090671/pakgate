@@ -66,12 +66,11 @@ fn main() {
     if target_os == "windows" {
         files.push("vendor/unrar/isnt.cpp".to_string());
     }
-    cc::Build::new()
+    let mut build = cc::Build::new();
+    build
         .cpp(true) // Switch to C++ library compilation.
         .opt_level(2)
         .std("c++14")
-        // by default cc crate tries to link against dynamic stdlib, which causes problems on windows-gnu target
-        .cpp_link_stdlib(None)
         .warnings(false)
         .extra_warnings(false)
         .flag_if_supported("-stdlib=libc++")
@@ -91,6 +90,14 @@ fn main() {
         .define("_LARGEFILE_SOURCE", None)
         .define("RAR_SMP", None)
         .define("RARDLL", None)
-        .files(&files)
-        .compile("libunrar.a");
+        .files(&files);
+    if target_os == "android" {
+        // 安卓端只打包一个 libpakgate_jni.so：把 libc++ 静态链进去，
+        // 否则运行时会因为缺 libc++_shared.so 导致 loadLibrary 失败（之前就踩了这个坑）
+        build.cpp_link_stdlib("c++_static");
+    } else {
+        // 原版行为：不显式链接标准库（windows-gnu 下动态链接会出问题）
+        build.cpp_link_stdlib(None);
+    }
+    build.compile("libunrar.a");
 }
