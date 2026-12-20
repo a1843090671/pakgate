@@ -3,15 +3,19 @@
 package com.pakgate.app;
 
 import android.app.Activity;
+import android.content.ContentProviderOperation;
+import android.content.ContentProviderResult;
 import android.content.ContentValues;
 import android.content.Intent;
 import android.database.Cursor;
 import android.graphics.Color;
 import android.net.Uri;
+import android.os.Build;
 import android.os.Bundle;
 import android.os.Environment;
 import android.provider.DocumentsContract;
 import android.provider.MediaStore;
+import android.provider.Settings;
 import android.util.Base64;
 import android.view.ViewGroup;
 import android.webkit.JavascriptInterface;
@@ -435,9 +439,148 @@ public class MainActivity extends Activity {
         return total;
     }
 
-    // 把文件清单写进「下载/pakgate/...」；文件多的时候多线程写 MediaStore，比一个个来快
+    // 是否已开「所有文件访问权限」（Android 11+）：开了之后原生内核可以直接往「下载/pakgate」写文件
+    private boolean directAllowed() {
+        try {
+            if (Build.VERSION.SDK_INT >= 30) {
+                return Environment.isExternalStorageManager();
+            }
+        } catch (Throwable ignored) {
+        }
+        return false;
+    }
+
+    // 批量建 MediaStore 条目（IS_PENDING=1），个别机型不支持批量就返回 null
+    private Uri[] batchCreate(List<PubTask> tasks) {
+        int n = tasks.size();
+        Uri[] uris = new Uri[n];
+        int batch = 100;
+        for (int start = 0; start < n; start += batch) {
+            int end = Math.min(n, start + batch);
+            ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+            for (int i = start; i < end; i++) {
+                PubTask t = tasks.get(i);
+                ContentValues cv = new ContentValues();
+                cv.put(MediaStore.MediaColumns.DISPLAY_NAME, t.file.getName());
+                cv.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(t.file.getName()));
+                cv.put(MediaStore.MediaColumns.RELATIVE_PATH, t.rel);
+                cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+                ops.add(ContentProviderOperation.newInsert(MediaStore.Downloads.EXTERNAL_CONTENT_URI)
+                        .withValues(cv).build());
+            }
+            try {
+                ContentProviderResult[] rs = getContentResolver().applyBatch(MediaStore.AUTHORITY, ops);
+                if (rs == null || rs.length != ops.size()) throw new IllegalStateException("batch");
+                for (int i = 0; i < rs.length; i++) {
+                    if (rs[i].uri == null) throw new IllegalStateException("batch uri");
+                    uris[start + i] = rs[i].uri;
+                }
+            } catch (Exception e) {
+                for (Uri u : uris) {
+                    if (u != null) {
+                        try {
+                            getContentResolver().delete(u, null, null);
+                        } catch (Exception ignored) {
+                        }
+                    }
+                }
+                return null;
+            }
+        }
+        return uris;
+    }
+
+    // 批量把 IS_PENDING 置 0（失败就逐个 update）
+    private void batchFinish(Uri[] uris, boolean[] copied) {
+        ArrayList<ContentProviderOperation> ops = new ArrayList<>();
+        ArrayList<Uri> list = new ArrayList<>();
+        for (int i = 0; i < uris.length; i++) {
+            if (uris[i] == null || !copied[i]) continue;
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            ops.add(ContentProviderOperation.newUpdate(uris[i]).withValues(cv).build());
+            list.add(uris[i]);
+        }
+        int batch = 100;
+        for (int start = 0; start < ops.size(); start += batch) {
+            int end = Math.min(ops.size(), start + batch);
+            ArrayList<ContentProviderOperation> chunk = new ArrayList<>(ops.subList(start, end));
+            try {
+                getContentResolver().applyBatch(MediaStore.AUTHORITY, chunk);
+            } catch (Exception e) {
+                for (int i = start; i < end; i++) {
+                    try {
+                        ContentValues cv = new ContentValues();
+                        cv.put(MediaStore.MediaColumns.IS_PENDING, 0);
+                        getContentResolver().update(list.get(i), cv, null, null);
+                    } catch (Exception ignored) {
+                    }
+                }
+            }
+        }
+    }
+
+    // 把缓存文件拷进已建好的 MediaStore 条目
+    private boolean copyInto(Uri uri, File f, AtomicLong progress) {
+        try (InputStream in = new FileInputStream(f);
+             OutputStream out = getContentResolver().openOutputStream(uri)) {
+            if (out == null) return false;
+            byte[] buf = new byte[1 << 20];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+                if (progress != null) progress.addAndGet(n);
+            }
+            out.flush();
+            return true;
+        } catch (Exception e) {
+            return false;
+        }
+    }
+
+    // 把文件清单写进「下载/pakgate/...」：批量创建条目 → 多线程拷内容 → 批量取消 pending
+    // 个别机型不支持批量就退回逐个 insert/update
     private int[] publishTasks(List<PubTask> tasks, AtomicLong done) {
         if (tasks.isEmpty()) return new int[]{0, 0};
+        int n = tasks.size();
+        Uri[] uris = batchCreate(tasks);
+        if (uris == null) return publishTasksOneByOne(tasks, done);
+        boolean[] copied = new boolean[n];
+        int threads = Math.min(6, Math.max(1, n));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        List<Future<?>> fs = new ArrayList<>();
+        for (int i = 0; i < n; i++) {
+            final int idx = i;
+            fs.add(pool.submit(() -> {
+                copied[idx] = copyInto(uris[idx], tasks.get(idx).file, done);
+            }));
+        }
+        pool.shutdown();
+        for (Future<?> f : fs) {
+            try {
+                f.get();
+            } catch (Exception ignored) {
+            }
+        }
+        int ok = 0;
+        int bad = 0;
+        for (int i = 0; i < n; i++) {
+            if (copied[i]) {
+                ok++;
+            } else {
+                bad++;
+                try {
+                    getContentResolver().delete(uris[i], null, null);
+                } catch (Exception ignored) {
+                }
+                uris[i] = null;
+            }
+        }
+        batchFinish(uris, copied);
+        return new int[]{ok, bad};
+    }
+
+    private int[] publishTasksOneByOne(List<PubTask> tasks, AtomicLong done) {
         int threads = Math.min(3, Math.max(1, tasks.size()));
         ExecutorService pool = Executors.newFixedThreadPool(threads);
         AtomicInteger okN = new AtomicInteger();
@@ -463,29 +606,54 @@ public class MainActivity extends Activity {
     private String doNativeUnpack(String pkgName, String keyName, String password) throws Exception {
         String pkgPath = stageInput(pkgName);
         if (pkgPath == null) {
+            jobPhase = "idle";
             return "{\"ok\":false,\"error\":" + JSONObject.quote("读不到选中的文件，重新选一下") + "}";
         }
         String keyPath = "";
         if (keyName != null && !keyName.isEmpty()) {
             String kp = stageInput(keyName);
             if (kp == null) {
+                jobPhase = "idle";
                 return "{\"ok\":false,\"error\":" + JSONObject.quote("读不到钥匙文件，重新选一下") + "}";
             }
             keyPath = kp;
         }
-        File outRoot = new File(getCacheDir(), "out");
-        deleteTree(outRoot);
-        if (!outRoot.mkdirs()) {
-            jobPhase = "idle";
-            return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
+        // 开了「所有文件访问权限」就直写：原生内核直接解到「下载/pakgate」，不经过缓存和逐个文件写入
+        boolean direct = directAllowed();
+        File outRoot = null;
+        if (direct) {
+            outRoot = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "pakgate");
+            if (!outRoot.exists() && !outRoot.mkdirs()) {
+                direct = false;
+                outRoot = null;
+            }
+        }
+        if (outRoot == null) {
+            outRoot = new File(getCacheDir(), "out");
+            deleteTree(outRoot);
+            if (!outRoot.mkdirs()) {
+                jobPhase = "idle";
+                return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
+            }
         }
         jobPhase = "unpack";
         String raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
                 outRoot.getAbsolutePath());
         JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false) && direct) {
+            // 直写失败（权限或存储异常）就退回缓存 + MediaStore
+            direct = false;
+            outRoot = new File(getCacheDir(), "out");
+            deleteTree(outRoot);
+            if (outRoot.mkdirs()) {
+                raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
+                        outRoot.getAbsolutePath());
+                res = new JSONObject(raw);
+            }
+        }
         if (!res.optBoolean("ok", false)) {
             jobPhase = "idle";
-            deleteTree(outRoot);
+            if (!direct) deleteTree(outRoot);
             return raw;
         }
         String kind = res.optString("kind", "archive");
@@ -500,6 +668,17 @@ public class MainActivity extends Activity {
         done.put("dirs", res.optLong("dirs", 0));
         done.put("size", res.optLong("size", 0));
         done.put("elapsedMs", res.optLong("elapsedMs", 0));
+        if (direct) {
+            done.put("direct", true);
+            done.put("savedFiles", res.optLong("files", 0));
+            done.put("savedTo", "下载/pakgate/" + name + ("archive".equals(kind) ? "/" : ""));
+            deleteTree(new File(getCacheDir(), "in"));
+            synchronized (pickLock) {
+                staged.clear();
+            }
+            jobPhase = "idle";
+            return done.toString();
+        }
         if ("archive".equals(kind)) {
             File dir = new File(outPath);
             String rel = Environment.DIRECTORY_DOWNLOADS + "/pakgate/" + name;
@@ -629,6 +808,15 @@ public class MainActivity extends Activity {
         }
     }
 
+    // 从系统设置返回时通知页面刷新「极速直写」状态
+    @Override
+    protected void onResume() {
+        super.onResume();
+        if (web != null) {
+            web.evaluateJavascript("window.__pgDirectChanged && window.__pgDirectChanged()", null);
+        }
+    }
+
     @Override
     public void onBackPressed() {
         finish();
@@ -681,6 +869,36 @@ public class MainActivity extends Activity {
             } catch (Throwable t) {
                 return "";
             }
+        }
+
+        // 是否已开「所有文件访问权限」（开了之后解压直接写进「下载/pakgate」，不用逐个文件写入）
+        @JavascriptInterface
+        public boolean directReady() {
+            return directAllowed();
+        }
+
+        // 打开系统的「所有文件访问权限」设置页
+        @JavascriptInterface
+        public void requestDirect() {
+            runOnUiThread(() -> {
+                try {
+                    Intent i;
+                    if (Build.VERSION.SDK_INT >= 30) {
+                        i = new Intent(Settings.ACTION_MANAGE_APP_ALL_FILES_ACCESS_PERMISSION,
+                                Uri.parse("package:" + getPackageName()));
+                    } else {
+                        i = new Intent(Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                                Uri.parse("package:" + getPackageName()));
+                    }
+                    startActivity(i);
+                } catch (Exception e) {
+                    try {
+                        startActivity(new Intent(Settings.ACTION_MANAGE_ALL_FILES_ACCESS_PERMISSION));
+                    } catch (Exception ignored) {
+                        Toast.makeText(MainActivity.this, "打不开系统设置", Toast.LENGTH_SHORT).show();
+                    }
+                }
+            });
         }
 
         // 原生库没加载上时把原因给页面看（否则会悄悄退回网页版内核，用户不知道）
