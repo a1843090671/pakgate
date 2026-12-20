@@ -67,7 +67,7 @@
 
 嫌浏览器里选文件麻烦，可以装个约 4.9 MB 的 App（内置 Rust 原生内核）：
 
-**下载：[pakgate-android-0.1.7.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.7.apk)**
+**下载：[pakgate-android-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.4.apk)**
 
 - 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
 - 内置原生内核（[`android/jni/`](android/jni/) 交叉编译成 `libpakgate_jni.so`）：除了 pakgate 包，还能解 **zip / 7z / rar / tar / tar.gz / bz2 / xz / zst / lz4** 以及单文件 **gz / bz2 / xz / zst / lz4**，有密码的填上密码即可
@@ -78,7 +78,7 @@
 - 源码在 [`android/`](android/)：`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio；`android/jni/` 是原生内核，用 `build_native.ps1` + NDK 交叉编译
 - 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
 
-**完整版（能打包）**：[pakgate-android-full-0.2.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.4.apk)
+**完整版（能打包）**：[pakgate-android-full-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.1.4.apk)
 
 包名是 `com.pakgate.full`，和上面那个可以同时装。同样内置原生内核，能解通用压缩包。多出来的能力：
 
