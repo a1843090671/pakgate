@@ -52,7 +52,7 @@ enum Command {
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        None => match gui::run(true) {
+        None => match gui::run(true, Vec::new()) {
             Ok(()) => ExitCode::SUCCESS,
             Err(e) => {
                 pakgate::fatal_dialog(

@@ -177,7 +177,7 @@ pub struct App {
     single_tab: Mode,
 }
 
-pub fn run(readonly: bool) -> Result<(), String> {
+pub fn run(readonly: bool, initial: Vec<PathBuf>) -> Result<(), String> {
     let prefs = Prefs::load();
     let en = prefs.lang == Lang::En;
     let title = match (readonly, en) {
@@ -210,7 +210,9 @@ pub fn run(readonly: bool) -> Result<(), String> {
     eframe::run_native(
         "pakgate",
         options,
-        Box::new(move |cc| Ok(Box::new(App::new(cc, readonly, prefs)) as Box<dyn eframe::App>)),
+        Box::new(move |cc| {
+            Ok(Box::new(App::new(cc, readonly, prefs, initial)) as Box<dyn eframe::App>)
+        }),
     )
     .map_err(|e| e.to_string())
 }
@@ -390,7 +392,12 @@ impl App {
         ctx.send_viewport_cmd(egui::ViewportCommand::InnerSize(size));
     }
 
-    fn new(cc: &eframe::CreationContext<'_>, readonly: bool, prefs: Prefs) -> Self {
+    fn new(
+        cc: &eframe::CreationContext<'_>,
+        readonly: bool,
+        prefs: Prefs,
+        initial: Vec<PathBuf>,
+    ) -> Self {
         setup_fonts(&cc.egui_ctx);
         setup_theme(&cc.egui_ctx);
 
@@ -443,6 +450,11 @@ impl App {
             single_tab: if readonly { Mode::Unpack } else { Mode::Pack },
         };
         app.pwbook_saved = app.pwbook_text.clone();
+        // 命令行/文件关联带上来的压缩包：直接放进还原栏
+        if !initial.is_empty() {
+            app.single_tab = Mode::Unpack;
+            app.accept(Mode::Unpack, initial);
+        }
         app
     }
 

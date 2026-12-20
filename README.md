@@ -175,6 +175,9 @@ pakgate pack D:\某个文件夹 --password 你的密码 --sfx
 # 还原（上锁的包）
 pakgate unpack 某个文件夹.exe 某个文件夹.neg --password 你的密码
 
+# 打开界面并直接载入压缩包（文件关联 / 双击时用）
+pakgate open 某个压缩包.zip
+
 # 查看钥匙信息
 pakgate info 某个文件夹.neg
 ```
@@ -209,13 +212,17 @@ game.negdata  全部数据
 
 ## 兼容旧格式
 
-拖入 `.zip` / `.7z` / `.rar` 也能解，但**快不了**——慢的是格式里的算法，不是本程序：
+拖入 `.zip` / `.7z` / `.rar`，以及 `.tar`、`.tar.gz`/`.tgz`、`.tar.bz2`/`.tbz2`/`.tbz`、`.tar.xz`/`.txz`、`.tar.zst`/`.tzst`、`.tar.lz4` 和单文件压缩流 `.gz` / `.bz2` / `.xz` / `.zst` / `.lz4` 也能解，但**快不了**——慢的是格式里的算法，不是本程序：
 
 | 格式 | 算法 | 速度上限 |
 |---|---|---|
-| zip | Deflate（1993） | 300-400 MB/s |
-| 7z | LZMA | 50-100 MB/s |
+| tar | 不压缩，只是文件串成一条流 | 300-800 MB/s（受磁盘限制） |
+| zip / tar.gz / gz | Deflate（1993） | 100-400 MB/s |
+| 7z / tar.xz / xz | LZMA | 20-100 MB/s |
 | rar | RAR 算法，只能单线程顺序解 | 50-150 MB/s，固实包更慢 |
+| tar.bz2 / bz2 | BZip2，只能顺序解 | 20-50 MB/s |
+| tar.zst / zst | Zstd | 300-800 MB/s（受磁盘限制） |
+| tar.lz4 / lz4 | LZ4 | 500-1500 MB/s（受磁盘限制） |
 | 本程序的包 | LZ4 / zstd | 1-3 GB/s（受磁盘限制） |
 
 有密码的包填上密码即可；留空按无密码解。rar 支持 RAR4 / RAR5、密码和多卷分卷（从 part2 拖进来会自动回到第一卷），解压库用的是官方 UnRAR 源码静态编译，仍然单文件、无外部依赖。

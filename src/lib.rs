@@ -6,6 +6,7 @@ pub mod crypto;
 pub mod error;
 pub mod format;
 pub mod gui;
+pub mod legacy_extra;
 pub mod ops;
 
 /// 界面起不来时弹个窗说明原因（GUI 程序没有控制台，错误会被吞掉）

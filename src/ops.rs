@@ -983,7 +983,7 @@ pub fn unpack(
     let is_lz4 = key.is_lz4();
     let chunked = key.is_chunked();
     let zstd = key.is_zstd();
-    let mut digest = [0u8; 32];
+    let digest;
     let outcome = if zstd || (is_lz4 && chunked) {
         let mut decoder = ChunkDecoder::new(&mut reader, zstd);
         let result = if is_dir {
@@ -1140,19 +1140,60 @@ pub fn unpack_plain(
 }
 
 /// 旧时代的压缩格式：能解，但快不了——慢的是格式里的算法，不是程序。
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LegacyKind {
     Zip,
     SevenZ,
     Rar,
+    Tar,
+    TarGz,
+    TarBz2,
+    TarXz,
+    TarZst,
+    TarLz4,
+    Gz,
+    Bz2,
+    Xz,
+    Zst,
+    Lz4,
 }
 
 impl LegacyKind {
+    /// 新格式对应 legacy_extra 里的种类；zip/7z/rar 返回 None
+    pub fn extra(self) -> Option<crate::legacy_extra::ExtraKind> {
+        use crate::legacy_extra::ExtraKind as E;
+        Some(match self {
+            LegacyKind::Tar => E::Tar,
+            LegacyKind::TarGz => E::TarGz,
+            LegacyKind::TarBz2 => E::TarBz2,
+            LegacyKind::TarXz => E::TarXz,
+            LegacyKind::TarZst => E::TarZst,
+            LegacyKind::TarLz4 => E::TarLz4,
+            LegacyKind::Gz => E::Gz,
+            LegacyKind::Bz2 => E::Bz2,
+            LegacyKind::Xz => E::Xz,
+            LegacyKind::Zst => E::Zst,
+            LegacyKind::Lz4 => E::Lz4,
+            _ => return None,
+        })
+    }
+
     pub fn name(self) -> &'static str {
         match self {
             LegacyKind::Zip => "zip",
             LegacyKind::SevenZ => "7z",
             LegacyKind::Rar => "rar",
+            LegacyKind::Tar => "tar",
+            LegacyKind::TarGz => "tar.gz",
+            LegacyKind::TarBz2 => "tar.bz2",
+            LegacyKind::TarXz => "tar.xz",
+            LegacyKind::TarZst => "tar.zst",
+            LegacyKind::TarLz4 => "tar.lz4",
+            LegacyKind::Gz => "gz",
+            LegacyKind::Bz2 => "bz2",
+            LegacyKind::Xz => "xz",
+            LegacyKind::Zst => "zst",
+            LegacyKind::Lz4 => "lz4",
         }
     }
 
@@ -1162,6 +1203,12 @@ impl LegacyKind {
             LegacyKind::Zip => "约 300-400 MB/s（Deflate 算法上限）",
             LegacyKind::SevenZ => "约 50-100 MB/s（LZMA 算法上限）",
             LegacyKind::Rar => "约 50-150 MB/s，固实包更慢（RAR 算法上限，且只能单线程）",
+            LegacyKind::Tar => "约 300-800 MB/s（不压缩，受磁盘限制）",
+            LegacyKind::TarGz | LegacyKind::Gz => "约 100-200 MB/s（Deflate 算法上限）",
+            LegacyKind::TarBz2 | LegacyKind::Bz2 => "约 20-50 MB/s（BZip2 算法上限）",
+            LegacyKind::TarXz | LegacyKind::Xz => "约 20-80 MB/s（LZMA 算法上限）",
+            LegacyKind::TarZst | LegacyKind::Zst => "约 300-800 MB/s（Zstd 解压，受磁盘限制）",
+            LegacyKind::TarLz4 | LegacyKind::Lz4 => "约 500-1500 MB/s（LZ4 解压，受磁盘限制）",
         }
     }
 
@@ -1170,6 +1217,12 @@ impl LegacyKind {
             LegacyKind::Zip => "慢的是 Deflate 这个 1993 年的算法，不是本程序",
             LegacyKind::SevenZ => "慢的是 LZMA 这个高压缩率算法，不是本程序",
             LegacyKind::Rar => "慢的是 RAR 算法本身，而且解压天生只能顺序进行，并行加速对它无效",
+            LegacyKind::Tar => "tar 只是把文件串成一条流，本身不压缩",
+            LegacyKind::TarGz | LegacyKind::Gz => "慢的是 Deflate 这个 1993 年的算法，不是本程序",
+            LegacyKind::TarBz2 | LegacyKind::Bz2 => "慢的是 BZip2 算法本身，只能顺序解，不是本程序",
+            LegacyKind::TarXz | LegacyKind::Xz => "慢的是 LZMA 这个高压缩率算法，不是本程序",
+            LegacyKind::TarZst | LegacyKind::Zst => "Zstd 解压本身很快，慢不到哪去，不是本程序",
+            LegacyKind::TarLz4 | LegacyKind::Lz4 => "LZ4 解压本身很快，慢不到哪去，不是本程序",
         }
     }
 
@@ -1179,6 +1232,12 @@ impl LegacyKind {
             LegacyKind::Zip => "about 300-400 MB/s (Deflate limit)",
             LegacyKind::SevenZ => "about 50-100 MB/s (LZMA limit)",
             LegacyKind::Rar => "about 50-150 MB/s, slower for solid archives (RAR limit, single-threaded)",
+            LegacyKind::Tar => "about 300-800 MB/s (no compression, disk-bound)",
+            LegacyKind::TarGz | LegacyKind::Gz => "about 100-200 MB/s (Deflate limit)",
+            LegacyKind::TarBz2 | LegacyKind::Bz2 => "about 20-50 MB/s (BZip2 limit)",
+            LegacyKind::TarXz | LegacyKind::Xz => "about 20-80 MB/s (LZMA limit)",
+            LegacyKind::TarZst | LegacyKind::Zst => "about 300-800 MB/s (Zstd, disk-bound)",
+            LegacyKind::TarLz4 | LegacyKind::Lz4 => "about 500-1500 MB/s (LZ4, disk-bound)",
         }
     }
 
@@ -1189,19 +1248,65 @@ impl LegacyKind {
             LegacyKind::Rar => {
                 "the bottleneck is RAR itself, which can only be unpacked sequentially — not pakgate"
             }
+            LegacyKind::Tar => "tar itself does not compress — it just concatenates files into one stream",
+            LegacyKind::TarGz | LegacyKind::Gz => "the bottleneck is Deflate, a 1993 algorithm — not pakgate",
+            LegacyKind::TarBz2 | LegacyKind::Bz2 => {
+                "the bottleneck is BZip2 itself, which only decodes sequentially — not pakgate"
+            }
+            LegacyKind::TarXz | LegacyKind::Xz => "the bottleneck is LZMA, a high-ratio algorithm — not pakgate",
+            LegacyKind::TarZst | LegacyKind::Zst => "Zstd decoding is already fast — not pakgate",
+            LegacyKind::TarLz4 | LegacyKind::Lz4 => "LZ4 decoding is already fast — not pakgate",
         }
     }
 }
 
-/// 按扩展名判断是不是旧格式压缩包
+/// 按文件名后缀判断是不是旧格式压缩包（长的复合后缀优先）
 pub fn legacy_kind(path: &Path) -> Option<LegacyKind> {
-    let ext = path.extension()?.to_string_lossy().to_ascii_lowercase();
-    match ext.as_str() {
-        "zip" => Some(LegacyKind::Zip),
-        "7z" => Some(LegacyKind::SevenZ),
-        "rar" => Some(LegacyKind::Rar),
-        _ => None,
+    let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
+    let has = |s: &str| name.ends_with(s);
+    if has(".tar.gz") || has(".tgz") {
+        return Some(LegacyKind::TarGz);
     }
+    if has(".tar.bz2") || has(".tbz2") || has(".tbz") {
+        return Some(LegacyKind::TarBz2);
+    }
+    if has(".tar.xz") || has(".txz") {
+        return Some(LegacyKind::TarXz);
+    }
+    if has(".tar.zst") || has(".tzst") {
+        return Some(LegacyKind::TarZst);
+    }
+    if has(".tar.lz4") {
+        return Some(LegacyKind::TarLz4);
+    }
+    if has(".tar") {
+        return Some(LegacyKind::Tar);
+    }
+    if has(".zip") {
+        return Some(LegacyKind::Zip);
+    }
+    if has(".7z") {
+        return Some(LegacyKind::SevenZ);
+    }
+    if has(".rar") {
+        return Some(LegacyKind::Rar);
+    }
+    if has(".gz") {
+        return Some(LegacyKind::Gz);
+    }
+    if has(".bz2") {
+        return Some(LegacyKind::Bz2);
+    }
+    if has(".xz") {
+        return Some(LegacyKind::Xz);
+    }
+    if has(".zst") {
+        return Some(LegacyKind::Zst);
+    }
+    if has(".lz4") {
+        return Some(LegacyKind::Lz4);
+    }
+    None
 }
 
 /// 看文件头判断真实身份：不看扩展名，所以 photo.png 其实是 zip 也认得出来。
@@ -1215,6 +1320,8 @@ pub enum Kind {
     SevenZ,
     /// 认得出来但解不了
     Rar,
+    /// tar 家族 / 单文件压缩流等其它旧格式
+    LegacyExtra(LegacyKind),
 }
 
 impl Kind {
@@ -1225,12 +1332,16 @@ impl Kind {
             Kind::Zip => "zip",
             Kind::SevenZ => "7z",
             Kind::Rar => "rar",
+            Kind::LegacyExtra(k) => k.name(),
         }
     }
 
     /// 能不能单凭这一个文件解出来
     pub fn openable(self) -> bool {
-        matches!(self, Kind::Door | Kind::Zip | Kind::SevenZ | Kind::Rar)
+        matches!(
+            self,
+            Kind::Door | Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::LegacyExtra(_)
+        )
     }
 }
 
@@ -1239,8 +1350,9 @@ pub fn sniff(path: &Path) -> Option<Kind> {
         return Some(Kind::Door);
     }
     let mut f = File::open(path).ok()?;
-    let mut head = [0u8; 8];
-    let _ = f.read(&mut head);
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = &buf[..n];
     let kind = if head.starts_with(b"PK\x03\x04") || head.starts_with(b"PK\x05\x06") {
         Kind::Zip
     } else if head.starts_with(b"7z\xBC\xAF\x27\x1C") {
@@ -1249,18 +1361,68 @@ pub fn sniff(path: &Path) -> Option<Kind> {
         Kind::Rar
     } else if head.starts_with(b"NEGENT04") {
         Kind::Data
+    } else if head.len() >= 262 && &head[257..262] == b"ustar" {
+        Kind::LegacyExtra(LegacyKind::Tar)
+    } else if head.starts_with(&[0x1f, 0x8b]) {
+        let is_tar = File::open(path)
+            .map(|f2| peek_ustar(flate2::read::GzDecoder::new(f2)))
+            .unwrap_or(false);
+        let k = if is_tar { LegacyKind::TarGz } else { LegacyKind::Gz };
+        Kind::LegacyExtra(k)
+    } else if head.starts_with(b"BZh") {
+        let is_tar = File::open(path)
+            .map(|f2| peek_ustar(bzip2::read::BzDecoder::new(f2)))
+            .unwrap_or(false);
+        let k = if is_tar { LegacyKind::TarBz2 } else { LegacyKind::Bz2 };
+        Kind::LegacyExtra(k)
+    } else if head.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0]) {
+        let k = if legacy_kind(path) == Some(LegacyKind::TarXz) {
+            LegacyKind::TarXz
+        } else {
+            LegacyKind::Xz
+        };
+        Kind::LegacyExtra(k)
+    } else if head.starts_with(&[0x28, 0xB5, 0x2F, 0xFD]) {
+        let is_tar = File::open(path)
+            .ok()
+            .and_then(|f2| zstd::stream::read::Decoder::new(f2).ok())
+            .map(peek_ustar)
+            .unwrap_or(false);
+        let k = if is_tar { LegacyKind::TarZst } else { LegacyKind::Zst };
+        Kind::LegacyExtra(k)
+    } else if head.starts_with(&[0x04, 0x22, 0x4D, 0x18]) {
+        let is_tar = File::open(path)
+            .map(|f2| peek_ustar(lz4_flex::frame::FrameDecoder::new(f2)))
+            .unwrap_or(false);
+        let k = if is_tar { LegacyKind::TarLz4 } else { LegacyKind::Lz4 };
+        Kind::LegacyExtra(k)
     } else {
         return None;
     };
     Some(kind)
 }
 
-/// 只看文件头：是不是 zip / 7z / rar（旧格式）
+/// 偷看解压后的前 512 字节，判断里面是不是 tar（偏移 257 处有 ustar 魔数）
+fn peek_ustar(mut r: impl Read) -> bool {
+    let mut buf = [0u8; 512];
+    let mut n = 0;
+    while n < buf.len() {
+        match r.read(&mut buf[n..]) {
+            Ok(0) => break,
+            Ok(k) => n += k,
+            Err(_) => break,
+        }
+    }
+    n >= 262 && &buf[257..262] == b"ustar"
+}
+
+/// 只看文件头：是不是旧格式压缩包（zip / 7z / rar / tar 家族 / 单文件压缩流）
 pub fn sniff_legacy(path: &Path) -> Option<LegacyKind> {
     match sniff(path)? {
         Kind::Zip => Some(LegacyKind::Zip),
         Kind::SevenZ => Some(LegacyKind::SevenZ),
         Kind::Rar => Some(LegacyKind::Rar),
+        Kind::LegacyExtra(k) => Some(k),
         _ => None,
     }
 }
@@ -1319,6 +1481,12 @@ fn unpack_legacy_as(
         LegacyKind::Zip => unpack_zip(src, out, password, progress),
         LegacyKind::SevenZ => unpack_7z(src, out, password, progress),
         LegacyKind::Rar => unpack_rar(src, out, password, progress),
+        _ => {
+            let extra = kind
+                .extra()
+                .ok_or_else(|| NegError::Io(format!("不支持的格式：{}", kind.name())))?;
+            crate::legacy_extra::unpack_extra(src, extra, out, progress)
+        }
     };
 
     match result {
@@ -1488,6 +1656,9 @@ fn extract_layer(
         }
         Kind::Rar => {
             unpack_legacy_as(src, LegacyKind::Rar, &out, password, progress)?;
+        }
+        Kind::LegacyExtra(k) => {
+            unpack_legacy_as(src, k, &out, password, progress)?;
         }
         Kind::Door => {
             unpack_plain(src, &out, password, progress)?;
@@ -1954,6 +2125,24 @@ fn name_of(path: &Path) -> NegResult<String> {
         .ok_or_else(|| NegError::Io("无法取得文件名".into()))
 }
 
+/// 输出目录用的名字：复合后缀（.tar.gz 等）整个去掉，其余等价 stem_of
+fn archive_stem(path: &Path) -> String {
+    let name = path
+        .file_name()
+        .map(|s| s.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let lower = name.to_ascii_lowercase();
+    for suf in [
+        ".tar.gz", ".tar.bz2", ".tar.xz", ".tar.zst", ".tar.lz4", ".tgz", ".tbz2", ".tbz",
+        ".txz", ".tzst",
+    ] {
+        if lower.ends_with(suf) && name.len() > suf.len() {
+            return name[..name.len() - suf.len()].to_string();
+        }
+    }
+    stem_of(path)
+}
+
 fn stem_of(path: &Path) -> String {
     path.file_stem()
         .map(|s| s.to_string_lossy().into_owned())
@@ -1983,7 +2172,7 @@ pub fn default_out_path(engine: &Path, out: Option<&Path>) -> PathBuf {
         return p.to_path_buf();
     }
     let dir = engine.parent().unwrap_or(Path::new("."));
-    let stem = stem_of(engine);
+    let stem = archive_stem(engine);
     let direct = dir.join(&stem);
     if !direct.exists() {
         return direct;

@@ -160,7 +160,10 @@ pub fn unpack(
 
     let try_once = |pw: Option<&str>| -> NegResult<(ops::UnpackInfo, bool)> {
         match ops::sniff(engine) {
-            Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) | Some(ops::Kind::Rar) => {
+            Some(ops::Kind::Zip)
+            | Some(ops::Kind::SevenZ)
+            | Some(ops::Kind::Rar)
+            | Some(ops::Kind::LegacyExtra(_)) => {
                 ops::unpack_legacy(engine, &out, pw, &mut progress()).map(|i| (i, false))
             }
             Some(ops::Kind::Data) => {

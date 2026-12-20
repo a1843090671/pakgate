@@ -24,6 +24,12 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Command {
+    /// 打开界面并载入压缩包（文件关联/双击时用）
+    Open {
+        /// 要还原的压缩包；.neg 钥匙也可以一起给
+        #[arg(required = true)]
+        files: Vec<PathBuf>,
+    },
     /// 把文件或文件夹打包成「等大的解压器 + 1KB 钥匙」
     Pack {
         /// 要打包的文件或文件夹
@@ -67,21 +73,26 @@ enum Command {
     },
 }
 
+fn run_gui(files: Vec<PathBuf>) -> ExitCode {
+    match gui::run(false, files) {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            pakgate::fatal_dialog(
+                "pakgate 界面启动失败",
+                &format!(
+                    "{e}\n\n最常见的原因是显卡驱动没装好（界面需要 OpenGL 3.3）。\n装好显卡驱动后重试即可；命令行模式不受影响。"
+                ),
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let cli = Cli::parse();
     match cli.command {
-        None => match gui::run(false) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(e) => {
-                pakgate::fatal_dialog(
-                    "pakgate 界面启动失败",
-                    &format!(
-                        "{e}\n\n最常见的原因是显卡驱动没装好（界面需要 OpenGL 3.3）。\n装好显卡驱动后重试即可；命令行模式不受影响。"
-                    ),
-                );
-                ExitCode::FAILURE
-            }
-        },
+        None => run_gui(Vec::new()),
+        Some(Command::Open { files }) => run_gui(files),
         Some(Command::Pack {
             file,
             out_dir,
