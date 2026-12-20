@@ -243,6 +243,18 @@ cargo build --release
 
 产物：`target/release/pakgate.exe` 与 `target/release/pakgate-opener.exe`，两个都要保留。
 
+### 一键发版
+
+```powershell
+# 编译 -> 组装成品 -> 打 zip -> 算 sha256 -> gh 发布
+.\scripts\release.ps1
+
+# 只出包不发布
+.\scripts\release.ps1 -NoPublish
+```
+
+需要先装 [GitHub CLI](https://cli.github.com/) 并 `gh auth login`。版本号取自 `Cargo.toml`，成品落在 `C:\AI\RUST\成品\pakgate-<版本>`。
+
 ## 提醒
 
 - **这是娱乐向项目**，重点在「把文件变成一扇门」这个想法本身，不是工业级备份工具
