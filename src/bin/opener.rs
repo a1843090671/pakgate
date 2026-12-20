@@ -38,7 +38,7 @@ enum Command {
         /// 密码本文件：一行一个密码，解包时自动挨个试
         #[arg(long)]
         pwbook: Option<PathBuf>,
-        /// 一路解到底：里面还套着 zip / 7z / 门就继续解
+        /// 一路解到底：里面还套着 zip / 7z / rar / 门就继续解
         #[arg(long)]
         deep: bool,
     },

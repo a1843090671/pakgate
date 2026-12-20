@@ -134,7 +134,7 @@ pub struct App {
     src_bytes: u64,
     engine: Option<PathBuf>,
     key: Option<PathBuf>,
-    /// 拖进来的是旧格式（zip / 7z）时，走兼容解压
+    /// 拖进来的是旧格式（zip / 7z / rar）时，走兼容解压
     legacy: Option<ops::LegacyKind>,
     key_needs_password: bool,
     key_is_dir: bool,
@@ -144,11 +144,6 @@ pub struct App {
     /// 上锁：产出「门 + 钥匙」；不上锁：产出双击即开的包
     lock: bool,
     sfx: bool,
-    lz4: bool,
-    /// 极速模式：分块 LZ4，压缩多线程、解压也能多线程
-    fast: bool,
-    /// zstd：体积更小，分块压缩/解压同样并行
-    zstd: bool,
     self_is_sfx: bool,
     self_locked: bool,
     readonly: bool,
@@ -421,9 +416,6 @@ impl App {
             unpack_pw: String::new(),
             lock: self_locked,
             sfx: true,
-            lz4: true,
-            fast: true,
-            zstd: false,
             self_is_sfx,
             self_locked,
             readonly,
@@ -518,9 +510,6 @@ impl App {
         }
         self.lock = self.self_locked;
         self.sfx = true;
-        self.lz4 = true;
-        self.fast = true;
-        self.zstd = false;
         self.status = if was_running {
             self.tr(
                 "已重置（刚才那趟不再理会）",
@@ -674,9 +663,6 @@ impl App {
         let legacy = self.legacy;
         let lock = self.lock;
         let sfx = if lock { self.sfx } else { true };
-        let lz4 = self.lz4;
-        let fast = self.fast;
-        let zstd = self.zstd;
         // 密码：打包只在上锁时用；还原时只要填了就用
         let typed = match which {
             Mode::Pack => &self.pack_pw,
@@ -754,9 +740,6 @@ impl App {
                         if lock { Some(&key_path) } else { None },
                         pack_password.as_deref(),
                         sfx,
-                        lz4,
-                        fast,
-                        zstd,
                         &mut progress,
                     )
                         .map(|info| {
@@ -1482,8 +1465,8 @@ impl App {
                             .to_string()
                         } else {
                             self.tr(
-                                "把包、钥匙拖进来；zip / 7z 改过后缀也认得",
-                                "drop the package and key here; renamed zip / 7z works too",
+                                "把包、钥匙拖进来；zip / 7z / rar 改过后缀也认得",
+                                "drop the package and key here; renamed zip / 7z / rar works too",
                             )
                             .to_string()
                         }
@@ -1527,9 +1510,9 @@ impl App {
             Mode::Unpack => {
                 if let Some(files) = rfd::FileDialog::new()
                     .set_title(if en {
-                        "Choose the package, the 1KB key, or a zip / 7z"
+                        "Choose the package, the 1KB key, or a zip / 7z / rar"
                     } else {
-                        "选择解压器、1KB 钥匙，或者 zip / 7z"
+                        "选择解压器、1KB 钥匙，或者 zip / 7z / rar"
                     })
                     .pick_files()
                 {
@@ -1573,8 +1556,8 @@ impl App {
         let running = matches!(self.phase, Phase::Running);
         let title = self.tr("一路解到底（去掉套娃）", "Unpack all the way (nested)");
         let on_note = self.tr(
-            "里面还套着 zip / 7z / 包就继续解，每层要密码会单独问",
-            "keeps going through nested zip / 7z / packages; asks per layer",
+            "里面还套着 zip / 7z / rar / 包就继续解，每层要密码会单独问",
+            "keeps going through nested zip / 7z / rar / packages; asks per layer",
         );
         let off_note = self.tr(
             "只解这一层，里面留着的包原样给你",
@@ -1680,7 +1663,7 @@ impl App {
                 }
             }
             Mode::Unpack => {
-                // 旧格式（zip / 7z）：密码框常驻，填了就按有密码解
+                // 旧格式（zip / 7z / rar）：密码框常驻，填了就按有密码解
                 if let Some(kind) = self.legacy {
                     let hint = tfmt!(
                         en,
@@ -1770,7 +1753,6 @@ impl App {
     /// 打包时可选：把门做成双击可开的自解压 exe
     fn sfx_row(&mut self, ui: &mut egui::Ui) {
         let running = matches!(self.phase, Phase::Running);
-        let en = self.is_en();
         let lock_title = self.tr("上锁（门 + 1KB 钥匙）", "Lock (door + 1KB key)");
         let lock_on_note = self.tr(
             "没有钥匙打不开，可以再设密码",
@@ -1811,97 +1793,6 @@ impl App {
                     );
                 });
             }
-            ui.horizontal(|ui| {
-                // 标题后面挂当前生效的算法，勾来勾去时一眼能看出在用哪个
-                let (algo, algo_en) = if !self.lz4 {
-                    ("", "")
-                } else if self.zstd {
-                    ("（zstd）", " (zstd)")
-                } else if self.fast {
-                    ("（LZ4 分块）", " (LZ4 chunked)")
-                } else {
-                    ("（LZ4）", " (LZ4)")
-                };
-                let title = if en {
-                    format!("Compress{algo_en}")
-                } else {
-                    format!("压缩内容{algo}")
-                };
-                let lz4_on = self.lz4;
-                ui.checkbox(&mut self.lz4, opt_text(&title, lz4_on, true));
-                ui.label(
-                    RichText::new(if !self.lz4 {
-                        self.tr("不压缩，体积与本体等大", "no compression — same size as the source")
-                    } else if self.zstd {
-                        self.tr("zstd：体积更小，压得慢一些", "zstd: smaller, but slower to pack")
-                    } else {
-                        self.tr(
-                            "解压快，压缩率一般；已压缩的资源几乎没收益",
-                            "fast to unpack; little gain on already-compressed data",
-                        )
-                    })
-                    .size(11.0)
-                    .color(MUTED),
-                );
-            });
-            ui.horizontal(|ui| {
-                let fast_ok = self.lz4 && !self.zstd;
-                let fast_on = self.fast;
-                let fast_title = self.tr("极速模式", "Turbo mode");
-                ui.add_enabled(
-                    !running && fast_ok,
-                    egui::Checkbox::new(&mut self.fast, opt_text(fast_title, fast_on, fast_ok)),
-                );
-                ui.label(
-                    RichText::new(if !self.lz4 {
-                        self.tr(
-                            "要先勾上「压缩内容」才能用",
-                            "turn on Compress first",
-                        )
-                    } else if self.zstd {
-                        self.tr(
-                            "zstd 本身就是分块并行，这项不再生效",
-                            "zstd is already parallel; this has no effect",
-                        )
-                    } else {
-                        self.tr(
-                            "分块压缩：压和解都用满 CPU，接近硬盘上限",
-                            "chunked parallel compression — near disk speed",
-                        )
-                    })
-                    .size(11.0)
-                    .color(if self.fast && self.lz4 && !self.zstd { ACCENT } else { MUTED }),
-                );
-            });
-            ui.horizontal(|ui| {
-                let zstd_ok = self.lz4;
-                let zstd_on = self.zstd;
-                let zstd_title = self.tr("zstd（体积更小）", "zstd (smaller)");
-                ui.add_enabled(
-                    !running && zstd_ok,
-                    egui::Checkbox::new(&mut self.zstd, opt_text(zstd_title, zstd_on, zstd_ok)),
-                );
-                ui.label(
-                    RichText::new(if !self.lz4 {
-                        self.tr(
-                            "要先勾上「压缩内容」才能用",
-                            "turn on Compress first",
-                        )
-                    } else if self.zstd {
-                        self.tr(
-                            "体积再小两三成，压得慢一些；已压缩的资源收益很小",
-                            "20-30% smaller, slower; little gain on compressed data",
-                        )
-                    } else {
-                        self.tr(
-                            "勾上后改用 zstd，体积能再小 20-30%",
-                            "switch to zstd: another 20-30% smaller",
-                        )
-                    })
-                    .size(11.0)
-                    .color(if self.zstd && self.lz4 { ACCENT } else { MUTED }),
-                );
-            });
         });
     }
 

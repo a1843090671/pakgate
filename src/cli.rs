@@ -36,9 +36,6 @@ pub fn pack(
     out_dir: Option<&Path>,
     password: Option<&str>,
     sfx: bool,
-    lz4: bool,
-    fast: bool,
-    zstd: bool,
     no_key: bool,
 ) -> NegResult<()> {
     if !file.exists() {
@@ -62,9 +59,6 @@ pub fn pack(
         if no_key { None } else { Some(&key) },
         password,
         sfx,
-        lz4,
-        fast,
-        zstd,
         &mut progress(),
     )?;
 
@@ -166,12 +160,9 @@ pub fn unpack(
 
     let try_once = |pw: Option<&str>| -> NegResult<(ops::UnpackInfo, bool)> {
         match ops::sniff(engine) {
-            Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) => {
+            Some(ops::Kind::Zip) | Some(ops::Kind::SevenZ) | Some(ops::Kind::Rar) => {
                 ops::unpack_legacy(engine, &out, pw, &mut progress()).map(|i| (i, false))
             }
-            Some(ops::Kind::Rar) => Err(NegError::Io(
-                "rar 暂时解不了：先用别的工具把里面的 zip / 7z 取出来".into(),
-            )),
             Some(ops::Kind::Data) => {
                 let key = key.ok_or(NegError::NoKey)?;
                 ops::unpack(engine, key, &out, pw, &mut progress()).map(|i| (i, true))

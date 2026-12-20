@@ -1,6 +1,6 @@
-﻿[package]
+[package]
 name = "pakgate"
-version = "0.1.2"
+version = "0.1.3"
 edition = "2021"
 description = "解压优先的打包工具：单文件双击还原，另有 1KB 钥匙的门（娱乐向，非压缩竞赛）"
 
@@ -29,6 +29,7 @@ rayon = "1"
 rfd = "0.15"
 sevenz-rust = { version = "0.6", features = ["aes256"] }
 sha2 = "0.10"
+unrar = { version = "0.5.8", default-features = false }
 zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
 zstd = "0.13"
 

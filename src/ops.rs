@@ -3,8 +3,9 @@ use std::collections::HashSet;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 
-use lz4_flex::frame::{FrameDecoder, FrameEncoder};
+use lz4_flex::frame::FrameDecoder;
 use rayon::prelude::*;
+use unrar::Archive;
 use zip::ZipArchive;
 
 use crate::crypto::{KeystreamReader, KeystreamWriter};
@@ -170,16 +171,13 @@ pub fn read_key(path: &Path) -> NegResult<Key> {
 }
 
 /// 打包：给出 key_file 就是「上锁的门」，不给就是「双击即开的压缩包」。
-/// lz4 为真时先过一层 LZ4 压缩；fast 为真时改成分块 LZ4，压和解都能多线程。
+/// 压缩算法固定为分块并行 LZ4，不提供其它选项。
 pub fn pack(
     src: &Path,
     engine: &Path,
     key_file: Option<&Path>,
     password: Option<&str>,
     sfx: bool,
-    lz4: bool,
-    fast: bool,
-    zstd: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<PackInfo> {
     pack_sources(
@@ -188,9 +186,6 @@ pub fn pack(
         key_file,
         password,
         sfx,
-        lz4,
-        fast,
-        zstd,
         progress,
     )
 }
@@ -203,9 +198,6 @@ pub fn pack_sources(
     key_file: Option<&Path>,
     password: Option<&str>,
     sfx: bool,
-    lz4: bool,
-    fast: bool,
-    zstd: bool,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<PackInfo> {
     let locked = key_file.is_some();
@@ -296,18 +288,8 @@ pub fn pack_sources(
     if as_archive {
         flags |= format::FLAG_DIR;
     }
-    if lz4 {
-        flags |= format::FLAG_LZ4;
-    }
-    // zstd 一律分块（块内独立，压和解都能并行）
-    if zstd {
-        flags |= format::FLAG_ZSTD | format::FLAG_CHUNKED;
-    }
-    // 极速模式只对 LZ4 有意义：分块了才能多线程压
-    let fast = fast && lz4 && !zstd;
-    if fast {
-        flags |= format::FLAG_CHUNKED;
-    }
+    // 打包固定走分块并行 LZ4：压和解都用满 CPU
+    flags |= format::FLAG_LZ4 | format::FLAG_CHUNKED;
 
     // 有密码就从密码派生种子，没密码就真随机
     let (seed, salt, iter) = match password {
@@ -386,30 +368,18 @@ pub fn pack_sources(
         let (mut fout, data_size, digest) = if locked || password.is_some() {
             let block = format::DEFAULT_BLOCK as usize;
             let mut writer = KeystreamWriter::new(fout, seed, block, total, |_, _| {});
-            write_body(
-                &mut writer, &root, as_archive, &entries, lz4, fast, zstd, total, progress,
-            )?;
+            write_body(&mut writer, &root, as_archive, &entries, total, progress)?;
             let (fout, digest, size) = writer.finish().map_err(|e| io_err("收尾失败", e))?;
             (fout, size, Some(digest))
         } else {
-            let size =
-                write_plain_body(&mut fout, &root, &entries, lz4, fast, zstd, total, progress)?;
+            let size = write_plain_body(&mut fout, &root, &entries, total, progress)?;
             (fout, size, None)
         };
 
         if sfx {
-            let mut footer_flags = 0u32;
+            let mut footer_flags = FOOTER_LZ4 | FOOTER_CHUNKED;
             if locked {
                 footer_flags |= FOOTER_LOCKED;
-            }
-            if lz4 {
-                footer_flags |= FOOTER_LZ4;
-            }
-            if fast || zstd {
-                footer_flags |= FOOTER_CHUNKED;
-            }
-            if zstd {
-                footer_flags |= FOOTER_ZSTD;
             }
             if !locked && password.is_some() {
                 footer_flags |= FOOTER_PASSWORD;
@@ -475,7 +445,7 @@ pub fn pack_sources(
         dirs,
         is_dir: as_archive,
         is_sfx: sfx,
-        is_lz4: lz4,
+        is_lz4: true,
         password: password.is_some(),
     })
 }
@@ -486,8 +456,6 @@ const FAST_CHUNK: usize = 4 * 1024 * 1024;
 const FAST_BATCH: usize = 8;
 /// 分块格式里每块的头部：压缩后长度 + 原始长度，各 4 字节。
 const CHUNK_HEADER: usize = 8;
-/// zstd 的压缩级别：3 是速度与体积的平衡点，再往上体积收益递减、速度掉得快。
-const ZSTD_LEVEL: i32 = 5;
 
 /// 极速模式的压缩器：明文按块攒，攒够一批就丢进线程池并行压，
 /// 再按顺序写出「[压缩后长度][原始长度][数据]」。
@@ -496,8 +464,6 @@ struct ChunkEncoder<'a, W: Write> {
     inner: &'a mut W,
     chunks: Vec<ChunkBuf>,
     filled: usize,
-    /// 真用 zstd，假用 LZ4
-    zstd: bool,
 }
 
 struct ChunkBuf {
@@ -508,7 +474,7 @@ struct ChunkBuf {
 }
 
 impl<'a, W: Write> ChunkEncoder<'a, W> {
-    fn new(inner: &'a mut W, zstd: bool) -> Self {
+    fn new(inner: &'a mut W) -> Self {
         let cap = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
         let chunks = (0..FAST_BATCH)
             .map(|_| ChunkBuf {
@@ -522,7 +488,6 @@ impl<'a, W: Write> ChunkEncoder<'a, W> {
             inner,
             chunks,
             filled: 0,
-            zstd,
         }
     }
 
@@ -531,26 +496,13 @@ impl<'a, W: Write> ChunkEncoder<'a, W> {
         if count == 0 {
             return Ok(());
         }
-        let zstd = self.zstd;
         self.chunks[..count]
             .par_iter_mut()
             .try_for_each(|c| -> io::Result<()> {
                 let n = c.plain_len;
                 let src = &c.plain[..n];
-                let clen = if zstd {
-                    let packed = zstd::bulk::compress(src, ZSTD_LEVEL)
-                        .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?;
-                    let plen = packed.len();
-                    if plen > c.comp.len() {
-                        c.comp = packed;
-                    } else {
-                        c.comp[..plen].copy_from_slice(&packed);
-                    }
-                    plen
-                } else {
-                    lz4_flex::block::compress_into(src, &mut c.comp)
-                        .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?
-                };
+                let clen = lz4_flex::block::compress_into(src, &mut c.comp)
+                    .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?;
                 // 压不动就别硬压：直接用原文更省
                 c.comp_len = if clen >= n { 0 } else { clen };
                 Ok(())
@@ -870,34 +822,15 @@ fn write_plain_body<W: Write>(
     w: &mut W,
     root: &Path,
     entries: &[Entry],
-    lz4: bool,
-    fast: bool,
-    zstd: bool,
     total: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<u64> {
     let mut counted = Counted { inner: w, n: 0 };
-    if zstd {
-        let mut encoder = ChunkEncoder::new(&mut counted, true);
-        write_payload(&mut encoder, root, true, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else if lz4 && fast {
-        let mut encoder = ChunkEncoder::new(&mut counted, false);
-        write_payload(&mut encoder, root, true, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else if lz4 {
-        let mut encoder = FrameEncoder::new(&mut counted);
-        write_payload(&mut encoder, root, true, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else {
-        write_payload(&mut counted, root, true, entries, total, progress)?;
-    }
+    let mut encoder = ChunkEncoder::new(&mut counted);
+    write_payload(&mut encoder, root, true, entries, total, progress)?;
+    encoder
+        .finish()
+        .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
     Ok(counted.n)
 }
 
@@ -925,33 +858,14 @@ fn write_body<W: Write + Send + 'static>(
     src: &Path,
     is_dir: bool,
     entries: &[Entry],
-    lz4: bool,
-    fast: bool,
-    zstd: bool,
     total: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<()> {
-    if zstd {
-        let mut encoder = ChunkEncoder::new(&mut *writer, true);
-        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else if lz4 && fast {
-        let mut encoder = ChunkEncoder::new(&mut *writer, false);
-        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else if lz4 {
-        let mut encoder = FrameEncoder::new(&mut *writer);
-        write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
-        encoder
-            .finish()
-            .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    } else {
-        write_payload(writer, src, is_dir, entries, total, progress)?;
-    }
+    let mut encoder = ChunkEncoder::new(&mut *writer);
+    write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
+    encoder
+        .finish()
+        .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
     Ok(())
 }
 
@@ -1230,6 +1144,7 @@ pub fn unpack_plain(
 pub enum LegacyKind {
     Zip,
     SevenZ,
+    Rar,
 }
 
 impl LegacyKind {
@@ -1237,6 +1152,7 @@ impl LegacyKind {
         match self {
             LegacyKind::Zip => "zip",
             LegacyKind::SevenZ => "7z",
+            LegacyKind::Rar => "rar",
         }
     }
 
@@ -1245,6 +1161,7 @@ impl LegacyKind {
         match self {
             LegacyKind::Zip => "约 300-400 MB/s（Deflate 算法上限）",
             LegacyKind::SevenZ => "约 50-100 MB/s（LZMA 算法上限）",
+            LegacyKind::Rar => "约 50-150 MB/s，固实包更慢（RAR 算法上限，且只能单线程）",
         }
     }
 
@@ -1252,6 +1169,7 @@ impl LegacyKind {
         match self {
             LegacyKind::Zip => "慢的是 Deflate 这个 1993 年的算法，不是本程序",
             LegacyKind::SevenZ => "慢的是 LZMA 这个高压缩率算法，不是本程序",
+            LegacyKind::Rar => "慢的是 RAR 算法本身，而且解压天生只能顺序进行，并行加速对它无效",
         }
     }
 
@@ -1260,6 +1178,7 @@ impl LegacyKind {
         match self {
             LegacyKind::Zip => "about 300-400 MB/s (Deflate limit)",
             LegacyKind::SevenZ => "about 50-100 MB/s (LZMA limit)",
+            LegacyKind::Rar => "about 50-150 MB/s, slower for solid archives (RAR limit, single-threaded)",
         }
     }
 
@@ -1267,6 +1186,9 @@ impl LegacyKind {
         match self {
             LegacyKind::Zip => "the bottleneck is Deflate, a 1993 algorithm — not pakgate",
             LegacyKind::SevenZ => "the bottleneck is LZMA, a high-ratio algorithm — not pakgate",
+            LegacyKind::Rar => {
+                "the bottleneck is RAR itself, which can only be unpacked sequentially — not pakgate"
+            }
         }
     }
 }
@@ -1277,6 +1199,7 @@ pub fn legacy_kind(path: &Path) -> Option<LegacyKind> {
     match ext.as_str() {
         "zip" => Some(LegacyKind::Zip),
         "7z" => Some(LegacyKind::SevenZ),
+        "rar" => Some(LegacyKind::Rar),
         _ => None,
     }
 }
@@ -1307,7 +1230,7 @@ impl Kind {
 
     /// 能不能单凭这一个文件解出来
     pub fn openable(self) -> bool {
-        matches!(self, Kind::Door | Kind::Zip | Kind::SevenZ)
+        matches!(self, Kind::Door | Kind::Zip | Kind::SevenZ | Kind::Rar)
     }
 }
 
@@ -1332,11 +1255,12 @@ pub fn sniff(path: &Path) -> Option<Kind> {
     Some(kind)
 }
 
-/// 只看文件头：是不是 zip / 7z（旧格式）
+/// 只看文件头：是不是 zip / 7z / rar（旧格式）
 pub fn sniff_legacy(path: &Path) -> Option<LegacyKind> {
     match sniff(path)? {
         Kind::Zip => Some(LegacyKind::Zip),
         Kind::SevenZ => Some(LegacyKind::SevenZ),
+        Kind::Rar => Some(LegacyKind::Rar),
         _ => None,
     }
 }
@@ -1394,6 +1318,7 @@ fn unpack_legacy_as(
     let result = match kind {
         LegacyKind::Zip => unpack_zip(src, out, password, progress),
         LegacyKind::SevenZ => unpack_7z(src, out, password, progress),
+        LegacyKind::Rar => unpack_rar(src, out, password, progress),
     };
 
     match result {
@@ -1561,6 +1486,9 @@ fn extract_layer(
         Kind::SevenZ => {
             unpack_legacy_as(src, LegacyKind::SevenZ, &out, password, progress)?;
         }
+        Kind::Rar => {
+            unpack_legacy_as(src, LegacyKind::Rar, &out, password, progress)?;
+        }
         Kind::Door => {
             unpack_plain(src, &out, password, progress)?;
         }
@@ -1673,6 +1601,99 @@ fn unpack_7z(
     }
     let (files, dirs) = count_tree(out);
     progress(1, 1);
+    Ok((files, dirs))
+}
+
+/// 把 unrar 的错误翻成人话：密码类错误要能被 looks_like_password 认出来
+fn rar_err(e: unrar::error::UnrarError, password_given: bool) -> NegError {
+    let m = e.to_string().to_lowercase();
+    if password_given || m.contains("password") || m.contains("encrypt") {
+        NegError::Io(format!("解压 rar 失败（密码不对或缺失）：{e}"))
+    } else {
+        NegError::Io(format!("解压 rar 失败（数据损坏）：{e}"))
+    }
+}
+
+/// RAR 只能顺序解，按文件粒度上报进度。
+fn unpack_rar(
+    src: &Path,
+    out: &Path,
+    password: Option<&str>,
+    progress: &mut dyn FnMut(u64, u64),
+) -> NegResult<(u64, u64)> {
+    // 分卷包从 part2 拖进来时，自动回到第一卷
+    let first = Archive::new(src).as_first_part();
+    let src = first.filename().to_path_buf();
+
+    // 先列一遍拿总大小，进度条才有分母；加密头没密码时列不出来，退化成 0/1
+    let mut total = 0u64;
+    let listing = match password {
+        Some(pw) => Archive::with_password(&src, pw),
+        None => Archive::new(&src),
+    };
+    if let Ok(mut it) = listing.open_for_listing() {
+        for e in it.by_ref().flatten() {
+            total += e.unpacked_size;
+        }
+    }
+    progress(0, total.max(1));
+
+    let opening = match password {
+        Some(pw) => Archive::with_password(&src, pw),
+        None => Archive::new(&src),
+    };
+    let mut archive = opening
+        .open_for_processing()
+        .map_err(|e| rar_err(e, password.is_some()))?;
+
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    let mut done = 0u64;
+    let denom = total.max(1);
+
+    while let Some(header) = archive
+        .read_header()
+        .map_err(|e| rar_err(e, password.is_some()))?
+    {
+        let name = header.entry().filename.to_string_lossy().into_owned();
+        let encrypted = header.entry().is_encrypted();
+        let size = header.entry().unpacked_size;
+        let is_file = header.entry().is_file();
+        // 防目录穿越：绝对路径、.. 一律跳过
+        let target = safe_join(out, &name);
+        if let Some(t) = target.as_deref() {
+            let dir = if is_file {
+                t.parent().unwrap_or(t)
+            } else {
+                t
+            };
+            fs::create_dir_all(dir).map_err(|e| io_err("创建目录失败", e))?;
+        }
+
+        if !is_file {
+            dirs += 1;
+            archive = header
+                .skip()
+                .map_err(|e| NegError::Io(format!("跳过 rar 条目失败：{e}")))?;
+            continue;
+        }
+
+        let Some(target) = target else {
+            archive = header
+                .skip()
+                .map_err(|e| NegError::Io(format!("跳过 rar 条目失败：{e}")))?;
+            continue;
+        };
+
+        archive = header
+            .extract_to(&target)
+            .map_err(|e| rar_err(e, encrypted || password.is_some()))?;
+        files += 1;
+        done += size;
+        progress(done.min(denom), denom);
+    }
+    progress(denom, denom);
+
     Ok((files, dirs))
 }
 

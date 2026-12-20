@@ -37,15 +37,6 @@ enum Command {
         /// 做成双击可开的自解压门（exe，会多带一个只读启动器）
         #[arg(long)]
         sfx: bool,
-        /// 先过一层 LZ4 压缩再加密（已压缩的游戏资源基本没什么收益）
-        #[arg(long)]
-        lz4: bool,
-        /// 极速模式：LZ4 改成分块压缩，多线程压、多线程解（需配合 --lz4）
-        #[arg(long)]
-        fast: bool,
-        /// 改用 zstd 压缩：体积更小（约为 LZ4 的一半），分块并行压和解（需配合 --lz4）
-        #[arg(long)]
-        zstd: bool,
         /// 不上锁：产出一个双击即开的包，不需要钥匙
         #[arg(long)]
         no_key: bool,
@@ -65,7 +56,7 @@ enum Command {
         /// 密码本文件：一行一个密码，解包时自动挨个试
         #[arg(long)]
         pwbook: Option<PathBuf>,
-        /// 一路解到底：里面还套着 zip / 7z / 门就继续解
+        /// 一路解到底：里面还套着 zip / 7z / rar / 门就继续解
         #[arg(long)]
         deep: bool,
     },
@@ -96,9 +87,6 @@ fn main() -> ExitCode {
             out_dir,
             password,
             sfx,
-            lz4,
-            fast,
-            zstd,
             no_key,
         }) => cli::run(|| {
             cli::pack(
@@ -106,9 +94,6 @@ fn main() -> ExitCode {
                 out_dir.as_deref(),
                 password.as_deref(),
                 sfx,
-                lz4,
-                fast,
-                zstd,
                 no_key,
             )
         }),
