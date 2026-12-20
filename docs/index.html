@@ -47,7 +47,7 @@ h1 small{display:block;font-size:12px;font-weight:500;color:var(--ink-soft);lett
   background:var(--card);border:1px solid var(--line);border-radius:var(--radius);
   box-shadow:var(--shadow);padding:16px;margin-bottom:14px;
 }
-.card[hidden]{display:none}
+[hidden]{display:none !important}
 .drop{
   display:block;width:100%;text-align:center;cursor:pointer;
   border:2px dashed #cfc6b6;border-radius:var(--radius);background:#fbf8f2;
@@ -2271,6 +2271,8 @@ const PG = (() => {
   }
 
   function switchTab(which) {
+    // 只解包版和普通网页里没有打包入口，防止误切过去
+    if (which === "pack" && !packSupported()) which = "unpack";
     el.tabUnpack.classList.toggle("active", which === "unpack");
     el.tabPack.classList.toggle("active", which === "pack");
     el.unpackPane.hidden = which !== "unpack";
@@ -2420,7 +2422,7 @@ const PG = (() => {
   }
 
   async function startPack() {
-    if (!pk.entries || !pk.readFile || st.busy) return;
+    if (!pk.entries || !pk.readFile || st.busy || !packSupported()) return;
     st.busy = true;
     el.packOptCard.hidden = true;
     el.packRunCard.hidden = false;

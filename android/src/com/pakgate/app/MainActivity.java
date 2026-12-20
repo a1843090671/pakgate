@@ -653,6 +653,18 @@ public class MainActivity extends Activity {
 
         @JavascriptInterface
         public void pickFolder() {
+            // 打包只有完整版（包名带 .full）能用；只解包版页面已经藏了入口，这里再兜一层
+            if (!"com.pakgate.full".equals(getPackageName())) {
+                runOnUiThread(() -> {
+                    Toast.makeText(MainActivity.this, "这是只解包版，不能打包", Toast.LENGTH_SHORT).show();
+                    if (web != null) {
+                        web.evaluateJavascript(
+                                "window.__pgFolderResult && window.__pgFolderResult('{\"error\":\"这是只解包版，不能打包\"}')",
+                                null);
+                    }
+                });
+                return;
+            }
             runOnUiThread(() -> {
                 Intent i = new Intent(Intent.ACTION_OPEN_DOCUMENT_TREE);
                 i.addFlags(Intent.FLAG_GRANT_READ_URI_PERMISSION);
