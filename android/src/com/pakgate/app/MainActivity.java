@@ -288,10 +288,10 @@ public class MainActivity extends Activity {
             return "1";
         }
 
-        // 页面靠这个决定要不要显示「打包」页
+        // 页面靠这个决定要不要显示「打包」页：只有完整版（包名带 .full）才给打包
         @JavascriptInterface
         public String features() {
-            return "unpack,pack";
+            return "com.pakgate.full".equals(getPackageName()) ? "unpack,pack" : "unpack";
         }
 
         @JavascriptInterface

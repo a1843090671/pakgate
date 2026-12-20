@@ -65,9 +65,9 @@
 
 ## 安卓 App（可选）
 
-嫌浏览器里选文件麻烦，可以装个 60 KB 的小 App：
+嫌浏览器里选文件麻烦，可以装个约 110 KB 的小 App：
 
-**下载：[pakgate-android-0.1.1.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.1.apk)**
+**下载：[pakgate-android-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.4.apk)**
 
 - 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
 - 选包走系统文件选择器；解包结果存到「下载/pakgate/」，解完可以直接点「打开」
@@ -76,7 +76,7 @@
 - 源码在 [`android/`](android/)，`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio
 - 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
 
-**完整版（能打包）**：[pakgate-android-full-0.2.0.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.0.apk)
+**完整版（能打包）**：[pakgate-android-full-0.2.1.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.1.apk)
 
 包名是 `com.pakgate.full`，和上面那个可以同时装。多出来的能力：
 
