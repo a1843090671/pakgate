@@ -2160,11 +2160,29 @@ const PG = (() => {
         el.unpackBtn.disabled = !ready();
         return;
       }
-      showNativeDone(j, Date.now() - t0);
+      try {
+        showNativeDone(j, Date.now() - t0);
+      } catch (e) {
+        fail("显示结果出错：" + (e && e.message ? e.message : e));
+        el.infoCard.hidden = false;
+      }
     };
 
     window.__pgNativeResult = (raw) => finish(raw);
     nativeTimer = setInterval(() => {
+      // 先看原生侧有没有留下的结果：evaluateJavascript 回调可能丢（比如页面切到后台时），这里兜底
+      let doneRaw = "";
+      try {
+        if (typeof window.PGAndroid.nativeResult === "function") {
+          doneRaw = window.PGAndroid.nativeResult();
+        }
+      } catch (e) {
+        doneRaw = "";
+      }
+      if (doneRaw) {
+        finish(doneRaw);
+        return;
+      }
       let p = "";
       try {
         p = window.PGAndroid.nativeProgress();

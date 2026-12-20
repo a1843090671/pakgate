@@ -89,6 +89,9 @@ public class MainActivity extends Activity {
     private final Map<String, Uri> pickedUris = new LinkedHashMap<>();
     // 已经拷进 cacheDir/in 的临时文件：显示名 -> 本地路径
     private final Map<String, String> staged = new HashMap<>();
+    // 原生解包的最终结果：evaluateJavascript 回调偶尔会丢（比如页面在后台），页面轮询这里兜底
+    private final Object resultLock = new Object();
+    private String pendingResult = "";
     // 当前任务阶段（给页面显示进度）：idle / stage（拷进缓存）/ unpack（原生解压）/ publish（写入下载目录）
     private volatile String jobPhase = "idle";
     private volatile long stageDone = 0;
@@ -546,6 +549,9 @@ public class MainActivity extends Activity {
     }
 
     private void deliverNativeResult(final String json) {
+        synchronized (resultLock) {
+            pendingResult = json;
+        }
         runOnUiThread(() -> {
             if (web != null) {
                 web.evaluateJavascript(
@@ -727,9 +733,22 @@ public class MainActivity extends Activity {
             }
         }
 
+        // 页面轮询兜底取最终结果：取一次就清空，没结果时返回空串
+        @JavascriptInterface
+        public String nativeResult() {
+            synchronized (resultLock) {
+                String r = pendingResult;
+                pendingResult = "";
+                return r;
+            }
+        }
+
         // JS 发起解包：立刻返回，后台线程跑，完成后回调 window.__pgNativeResult(json)
         @JavascriptInterface
         public void nativeUnpack(final String pkgName, final String keyName, final String password) {
+            synchronized (resultLock) {
+                pendingResult = "";
+            }
             if (!nativeOk) {
                 deliverNativeResult("{\"ok\":false,\"error\":\"原生内核没有加载\"}");
                 return;
