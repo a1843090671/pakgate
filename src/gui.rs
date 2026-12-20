@@ -16,6 +16,9 @@ const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
 const MUTED: Color32 = Color32::from_rgb(140, 140, 140);
 const DANGER: Color32 = Color32::from_rgb(255, 96, 96);
 
+/// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，由 make_icon 生成）
+const ICON_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
+
 #[derive(Clone, Copy, PartialEq)]
 enum Mode {
     Pack,
@@ -201,6 +204,11 @@ pub fn run(readonly: bool) -> Result<(), String> {
             .with_title(title)
             .with_inner_size([w, h])
             .with_min_inner_size([min_w, min_h])
+            .with_icon(egui::IconData {
+                rgba: ICON_RGBA.to_vec(),
+                width: 64,
+                height: 64,
+            })
             .with_window_level(egui::WindowLevel::AlwaysOnTop),
         ..Default::default()
     };
