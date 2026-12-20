@@ -40,6 +40,11 @@ import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
+import java.util.concurrent.ExecutorService;
+import java.util.concurrent.Executors;
+import java.util.concurrent.Future;
+import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 
 public class MainActivity extends Activity {
     private static final int REQ_PICK = 1001;
@@ -84,6 +89,12 @@ public class MainActivity extends Activity {
     private final Map<String, Uri> pickedUris = new LinkedHashMap<>();
     // 已经拷进 cacheDir/in 的临时文件：显示名 -> 本地路径
     private final Map<String, String> staged = new HashMap<>();
+    // 当前任务阶段（给页面显示进度）：idle / stage（拷进缓存）/ unpack（原生解压）/ publish（写入下载目录）
+    private volatile String jobPhase = "idle";
+    private volatile long stageDone = 0;
+    private volatile long stageTotal = 0;
+    private final AtomicLong pubDone = new AtomicLong();
+    private final AtomicLong pubTotal = new AtomicLong();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -286,6 +297,9 @@ public class MainActivity extends Activity {
         if (!dir.exists() && !dir.mkdirs()) return null;
         File dst = new File(dir, safeName(name));
         File tmp = new File(dir, safeName(name) + ".part");
+        stageTotal = uriSize(uri);
+        stageDone = 0;
+        jobPhase = "stage";
         try (InputStream in = getContentResolver().openInputStream(uri);
              OutputStream out = new FileOutputStream(tmp)) {
             if (in == null) return null;
@@ -293,6 +307,7 @@ public class MainActivity extends Activity {
             int n;
             while ((n = in.read(buf)) > 0) {
                 out.write(buf, 0, n);
+                stageDone += n;
             }
             out.flush();
         } catch (Exception e) {
@@ -308,6 +323,19 @@ public class MainActivity extends Activity {
             staged.put(name, dst.getAbsolutePath());
         }
         return dst.getAbsolutePath();
+    }
+
+    private long uriSize(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.SIZE}, null, null, null);
+            if (c != null && c.moveToFirst() && !c.isNull(0)) return c.getLong(0);
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return 0;
     }
 
     private static void deleteTree(File f) {
@@ -335,7 +363,7 @@ public class MainActivity extends Activity {
     }
 
     // 把一个本地文件写进 MediaStore 的「下载/pakgate/...」，返回 content:// 地址
-    private String publishFile(File f, String name, String relPath) {
+    private String publishFile(File f, String name, String relPath, AtomicLong progress) {
         Uri uri = null;
         try {
             ContentValues cv = new ContentValues();
@@ -355,6 +383,7 @@ public class MainActivity extends Activity {
                 int n;
                 while ((n = in.read(buf)) > 0) {
                     out.write(buf, 0, n);
+                    if (progress != null) progress.addAndGet(n);
                 }
                 out.flush();
             }
@@ -373,24 +402,59 @@ public class MainActivity extends Activity {
         }
     }
 
-    // 把解压出来的目录整个发布到「下载/pakgate/<name>/...」；返回 {成功数, 失败数}
-    private int[] publishDir(File root, File dir, String relPath) {
-        int ok = 0;
-        int bad = 0;
+    private static class PubTask {
+        final File file;
+        final String rel;
+        final long size;
+
+        PubTask(File file, String rel, long size) {
+            this.file = file;
+            this.rel = rel;
+            this.size = size;
+        }
+    }
+
+    // 把解压出来的目录列成待写入清单，顺便算总字节数（给进度条用）
+    private long collectPubTasks(File dir, String relPath, List<PubTask> out) {
+        long total = 0;
         File[] kids = dir.listFiles();
-        if (kids == null) return new int[]{0, 0};
+        if (kids == null) return 0;
         Arrays.sort(kids, (a, b) -> a.getName().compareTo(b.getName()));
         for (File k : kids) {
             if (k.isDirectory()) {
-                int[] sub = publishDir(root, k, relPath + "/" + k.getName());
-                ok += sub[0];
-                bad += sub[1];
+                total += collectPubTasks(k, relPath + "/" + k.getName(), out);
             } else if (k.isFile()) {
-                if (publishFile(k, k.getName(), relPath).isEmpty()) bad++;
-                else ok++;
+                long len = k.length();
+                out.add(new PubTask(k, relPath, len));
+                total += len;
             }
         }
-        return new int[]{ok, bad};
+        return total;
+    }
+
+    // 把文件清单写进「下载/pakgate/...」；文件多的时候多线程写 MediaStore，比一个个来快
+    private int[] publishTasks(List<PubTask> tasks, AtomicLong done) {
+        if (tasks.isEmpty()) return new int[]{0, 0};
+        int threads = Math.min(3, Math.max(1, tasks.size()));
+        ExecutorService pool = Executors.newFixedThreadPool(threads);
+        AtomicInteger okN = new AtomicInteger();
+        AtomicInteger badN = new AtomicInteger();
+        List<Future<?>> fs = new ArrayList<>();
+        for (PubTask t : tasks) {
+            fs.add(pool.submit(() -> {
+                if (publishFile(t.file, t.file.getName(), t.rel, done).isEmpty()) badN.incrementAndGet();
+                else okN.incrementAndGet();
+            }));
+        }
+        pool.shutdown();
+        for (Future<?> f : fs) {
+            try {
+                f.get();
+            } catch (Exception e) {
+                badN.incrementAndGet();
+            }
+        }
+        return new int[]{okN.get(), badN.get()};
     }
 
     private String doNativeUnpack(String pkgName, String keyName, String password) throws Exception {
@@ -409,12 +473,15 @@ public class MainActivity extends Activity {
         File outRoot = new File(getCacheDir(), "out");
         deleteTree(outRoot);
         if (!outRoot.mkdirs()) {
+            jobPhase = "idle";
             return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
         }
+        jobPhase = "unpack";
         String raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
                 outRoot.getAbsolutePath());
         JSONObject res = new JSONObject(raw);
         if (!res.optBoolean("ok", false)) {
+            jobPhase = "idle";
             deleteTree(outRoot);
             return raw;
         }
@@ -433,10 +500,16 @@ public class MainActivity extends Activity {
         if ("archive".equals(kind)) {
             File dir = new File(outPath);
             String rel = Environment.DIRECTORY_DOWNLOADS + "/pakgate/" + name;
-            int[] stat = publishDir(dir, dir, rel);
+            List<PubTask> tasks = new ArrayList<>();
+            long totalBytes = collectPubTasks(dir, rel, tasks);
+            pubDone.set(0);
+            pubTotal.set(totalBytes);
+            jobPhase = "publish";
+            int[] stat = publishTasks(tasks, pubDone);
             done.put("savedFiles", stat[0]);
             done.put("savedTo", "下载/pakgate/" + name + "/");
             if (stat[0] == 0 && res.optLong("files", 0) > 0) {
+                jobPhase = "idle";
                 done.put("ok", false);
                 done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
                 deleteTree(outRoot);
@@ -447,8 +520,12 @@ public class MainActivity extends Activity {
             }
         } else {
             File file = new File(outPath);
-            String uri = publishFile(file, name, Environment.DIRECTORY_DOWNLOADS + "/pakgate");
+            pubDone.set(0);
+            pubTotal.set(file.length());
+            jobPhase = "publish";
+            String uri = publishFile(file, name, Environment.DIRECTORY_DOWNLOADS + "/pakgate", pubDone);
             if (uri.isEmpty()) {
+                jobPhase = "idle";
                 done.put("ok", false);
                 done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
                 deleteTree(outRoot);
@@ -464,6 +541,7 @@ public class MainActivity extends Activity {
         synchronized (pickLock) {
             staged.clear();
         }
+        jobPhase = "idle";
         return done.toString();
     }
 
@@ -605,14 +683,28 @@ public class MainActivity extends Activity {
             return nativeOk ? "" : nativeLoadError;
         }
 
+        // 进度格式：phase,done,total（phase：stage 拷进缓存 / unpack 原生解压 / publish 写入下载目录）
         @JavascriptInterface
         public String nativeProgress() {
-            if (!nativeOk) return "0,0";
-            try {
-                return MainActivity.nativeProgress();
-            } catch (Throwable t) {
-                return "0,0";
+            String ph = jobPhase;
+            if ("stage".equals(ph)) {
+                return "stage," + stageDone + "," + stageTotal;
             }
+            if ("publish".equals(ph)) {
+                return "publish," + pubDone.get() + "," + pubTotal.get();
+            }
+            if ("unpack".equals(ph)) {
+                String p = "0,0";
+                if (nativeOk) {
+                    try {
+                        p = MainActivity.nativeProgress();
+                    } catch (Throwable t) {
+                        p = "0,0";
+                    }
+                }
+                return "unpack," + p;
+            }
+            return "idle,0,0";
         }
 
         // JS 同步调用：把选中的文件拷进缓存并识别格式（通用压缩包走这里兜底）
@@ -630,6 +722,8 @@ public class MainActivity extends Activity {
                 return MainActivity.nativeInspect(pkg, key);
             } catch (Throwable t) {
                 return "{\"ok\":false,\"error\":" + JSONObject.quote("识别失败：" + t) + "}";
+            } finally {
+                jobPhase = "idle";
             }
         }
 
@@ -645,6 +739,7 @@ public class MainActivity extends Activity {
                 try {
                     json = doNativeUnpack(pkgName, keyName, password);
                 } catch (Throwable t) {
+                    jobPhase = "idle";
                     json = "{\"ok\":false,\"error\":" + JSONObject.quote("解包出错：" + t) + "}";
                 }
                 deliverNativeResult(json);

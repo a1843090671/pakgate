@@ -74,6 +74,19 @@ input[type=text],input[type=password],select{
   background:#fbf8f2;border:1px solid var(--line);border-radius:12px;outline:none;
 }
 input[type=text]:focus,input[type=password]:focus,select:focus{border-color:var(--brand);background:#fff}
+textarea{
+  width:100%;padding:12px 14px;font:inherit;font-size:15px;color:var(--ink);
+  background:#fbf8f2;border:1px solid var(--line);border-radius:12px;outline:none;
+  resize:vertical;min-height:86px;
+}
+textarea:focus{border-color:var(--brand);background:#fff}
+.pwbook-toggle{
+  display:inline-flex;align-items:center;gap:4px;background:none;border:none;padding:0;
+  font:inherit;font-size:13px;font-weight:600;color:var(--ink-soft);cursor:pointer;
+}
+.pwbook-toggle::before{content:"▸";font-size:11px}
+.pwbook-toggle[aria-expanded="true"]::before{content:"▾"}
+.pwbook-tip{font-size:12px;color:var(--ink-soft);line-height:1.6;margin-top:6px}
 select{appearance:none;background-image:linear-gradient(45deg,transparent 50%,#8a948e 50%),linear-gradient(135deg,#8a948e 50%,transparent 50%);background-position:calc(100% - 20px) 22px,calc(100% - 14px) 22px;background-size:6px 6px,6px 6px;background-repeat:no-repeat}
 .tabs{display:flex;gap:6px;background:#ece6da;border-radius:14px;padding:4px;margin:0 0 14px}
 .tab{
@@ -163,6 +176,14 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
       <div class="field" id="pwField" hidden>
         <label for="pwInput">密码<span class="hint">打包时设置的那个</span></label>
         <input type="password" id="pwInput" autocomplete="off" placeholder="输入密码">
+      </div>
+
+      <div class="field" id="pwbookField">
+        <button type="button" class="pwbook-toggle" id="pwbookToggle" aria-expanded="false">密码本（可放多个密码，解包时自动试）</button>
+        <div id="pwbookPanel" hidden>
+          <textarea id="pwbookInput" rows="3" spellcheck="false" autocapitalize="off" autocomplete="off" placeholder="一行一个密码；空行和 # 开头的行不算"></textarea>
+          <div class="pwbook-tip">存在这台设备上（明文），解包时先试上面密码框里的，再按顺序试这里的；别把网银、主邮箱这种密码写进来。</div>
+        </div>
       </div>
 
       <div class="btn-row">
@@ -1625,6 +1646,9 @@ const PG = (() => {
     keyName: $("keyName"),
     pwField: $("pwField"),
     pw: $("pwInput"),
+    pwbookToggle: $("pwbookToggle"),
+    pwbookPanel: $("pwbookPanel"),
+    pwbookInput: $("pwbookInput"),
     unpackBtn: $("unpackBtn"),
     preStatus: $("preStatus"),
     runCard: $("runCard"),
@@ -1695,6 +1719,43 @@ const PG = (() => {
     return '<span class="tag ' + kind + '">' + text + "</span>";
   }
 
+  // ---------- 密码本（存在本机 localStorage，和电脑版一样：一行一个，空行和 # 不算） ----------
+  const PWS_KEY = "pakgate_pwbook";
+
+  function bookList() {
+    const text = String(el.pwbookInput.value || "").replace(/^\uFEFF/, "");
+    return text.split(/\r?\n/).map((s) => s.trim()).filter((s) => s && s[0] !== "#");
+  }
+
+  // 解包时依次尝试的密码：密码框里的排最前，后面是密码本
+  function pwCandidates() {
+    const out = [];
+    const typed = el.pw.value;
+    if (typed) out.push(typed);
+    for (const p of bookList()) if (out.indexOf(p) < 0) out.push(p);
+    return out;
+  }
+
+  function updatePwbookLabel() {
+    const n = bookList().length;
+    el.pwbookToggle.textContent =
+      n > 0 ? "密码本（" + n + " 个，解包时自动试）" : "密码本（可放多个密码，解包时自动试）";
+  }
+
+  function loadPwbook() {
+    try {
+      el.pwbookInput.value = localStorage.getItem(PWS_KEY) || "";
+    } catch (e) {}
+    updatePwbookLabel();
+  }
+
+  function savePwbook() {
+    try {
+      localStorage.setItem(PWS_KEY, el.pwbookInput.value);
+    } catch (e) {}
+    updatePwbookLabel();
+  }
+
   function hideErr() {
     el.errCard.hidden = true;
   }
@@ -1746,7 +1807,7 @@ const PG = (() => {
     if (st.info.nativeLegacy) return true;
     if (st.info.locked && !st.key) return false;
     if (st.info.locked && st.keyInfo && st.keyInfo.size !== st.info.len) return false;
-    if (st.info.password && !el.pw.value) return false;
+    if (st.info.password && !el.pw.value && !bookList().length) return false;
     return true;
   }
 
@@ -1773,8 +1834,11 @@ const PG = (() => {
       msg = "这个包上锁了，先选 1KB 的钥匙文件。";
     } else if (info.locked && st.keyInfo && st.keyInfo.size !== info.len) {
       msg = "这把钥匙和包对不上（长度不一样），换一把试试。";
+    } else if (info.password && !el.pw.value && !bookList().length) {
+      msg = "这个包有密码，填上再开始（也可以在密码本里存几个）。";
     } else if (info.password && !el.pw.value) {
-      msg = "这个包有密码，填上再开始。";
+      msg = "密码框为空，会用密码本里的 " + bookList().length + " 个密码挨个试。";
+      cls = "status ok";
     } else {
       msg = "都齐了，点「开始解包」。";
       cls = "status ok";
@@ -1898,25 +1962,48 @@ const PG = (() => {
     }
 
     const t0 = Date.now();
+    const secs = () => ((Date.now() - t0) / 1000).toFixed(1) + " 秒";
     try {
-      const res = await PG.unpack({
-        file: st.pkg,
-        info: st.info,
-        keyFile: st.key,
-        password: el.pw.value,
-        onProgress: (p) => {
-          if (p.phase === "note") {
-            el.runStatus.textContent = p.message;
-            return;
+      const cands = pwCandidates();
+      const list = cands.length ? cands : [""];
+      let res = null;
+      let lastErr = null;
+      for (let i = 0; i < list.length; i++) {
+        try {
+          res = await PG.unpack({
+            file: st.pkg,
+            info: st.info,
+            keyFile: st.key,
+            password: list[i],
+            onProgress: (p) => {
+              if (p.phase === "note") {
+                el.runStatus.textContent = p.message + " · 已用 " + secs();
+                return;
+              }
+              if (p.phase === "read") {
+                const pct = p.total ? Math.min(100, Math.floor((p.done / p.total) * 100)) : 0;
+                el.bar.style.width = pct + "%";
+                el.runStatus.textContent =
+                  "正在解包 " + pct + "% · " + human(p.done) + " / " + human(p.total) +
+                  " · 已用 " + secs();
+              }
+            },
+          });
+          lastErr = null;
+          break;
+        } catch (e) {
+          lastErr = e;
+          const msg = e && e.message ? e.message : String(e);
+          // 密码本里有多个候选：密码不对就换下一个，其它错误直接报
+          if (list.length > 1 && /密码/.test(msg)) {
+            el.bar.style.width = "0%";
+            el.runStatus.textContent = "第 " + (i + 1) + " 个密码不对，换下一个… · 已用 " + secs();
+            continue;
           }
-          if (p.phase === "read") {
-            const pct = p.total ? Math.min(100, Math.floor((p.done / p.total) * 100)) : 0;
-            el.bar.style.width = pct + "%";
-            el.runStatus.textContent =
-              "正在解包 " + pct + "% · " + human(p.done) + " / " + human(p.total);
-          }
-        },
-      });
+          throw e;
+        }
+      }
+      if (lastErr) throw lastErr;
       st.result = res;
       showDone(res, Date.now() - t0);
     } catch (e) {
@@ -2049,7 +2136,8 @@ const PG = (() => {
     const t0 = Date.now();
     const pkgName = st.pkg && st.pkg.name ? st.pkg.name : "";
     const keyName = st.key && st.key.name ? st.key.name : "";
-    const pw = el.pw.value || "";
+    // 密码框 + 密码本，用换行拼起来交给原生内核逐个试
+    const pw = pwCandidates().join("\n");
     let finished = false;
     el.runStatus.textContent = "原生内核准备中…";
 
@@ -2085,14 +2173,38 @@ const PG = (() => {
       }
       if (!p) return;
       const parts = String(p).split(",");
-      const done = parseInt(parts[0], 10) || 0;
-      const total = parseInt(parts[1], 10) || 0;
-      if (total > 0) {
-        const pct = Math.min(100, Math.floor((done / total) * 100));
-        el.bar.style.width = pct + "%";
-        el.runStatus.textContent = "正在解包 " + pct + "% · " + human(done) + " / " + human(total);
+      let phase = "unpack";
+      let done = 0;
+      let total = 0;
+      if (parts.length >= 3) {
+        phase = parts[0];
+        done = parseInt(parts[1], 10) || 0;
+        total = parseInt(parts[2], 10) || 0;
       } else {
-        el.runStatus.textContent = "正在解包…（大文件先拷进缓存，稍等）";
+        done = parseInt(parts[0], 10) || 0;
+        total = parseInt(parts[1], 10) || 0;
+      }
+      const tail = " · 已用 " + ((Date.now() - t0) / 1000).toFixed(1) + " 秒";
+      if (phase === "stage") {
+        const pct = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+        el.bar.style.width = pct + "%";
+        el.runStatus.textContent = total > 0
+          ? "正在拷进缓存 " + pct + "% · " + human(done) + " / " + human(total) + tail
+          : "正在拷进缓存… " + human(done) + tail;
+      } else if (phase === "publish") {
+        const pct = total > 0 ? Math.min(100, Math.floor((done / total) * 100)) : 0;
+        el.bar.style.width = pct + "%";
+        el.runStatus.textContent = total > 0
+          ? "正在写入「下载/pakgate」 " + pct + "% · " + human(done) + " / " + human(total) + tail
+          : "正在写入「下载/pakgate」…" + tail;
+      } else if (phase === "unpack") {
+        if (total > 0) {
+          const pct = Math.min(100, Math.floor((done / total) * 100));
+          el.bar.style.width = pct + "%";
+          el.runStatus.textContent = "正在解压 " + pct + "% · " + human(done) + " / " + human(total) + tail;
+        } else {
+          el.runStatus.textContent = "正在解压…" + tail;
+        }
       }
     }, 120);
 
@@ -2233,6 +2345,15 @@ const PG = (() => {
     loadKey(el.keyInput.files[0] || null);
   });
   el.pw.addEventListener("input", refresh);
+  el.pwbookToggle.addEventListener("click", () => {
+    const open = el.pwbookPanel.hidden;
+    el.pwbookPanel.hidden = !open;
+    el.pwbookToggle.setAttribute("aria-expanded", open ? "true" : "false");
+  });
+  el.pwbookInput.addEventListener("input", () => {
+    savePwbook();
+    refresh();
+  });
   el.unpackBtn.addEventListener("click", start);
   el.saveBtn.addEventListener("click", save);
   el.againBtn.addEventListener("click", () => reset(true));
@@ -2600,6 +2721,7 @@ const PG = (() => {
     if (line) line.hidden = true;
   }
   el.dropHint.textContent = defaultDropHint();
+  loadPwbook();
   if (packSupported()) {
     el.tabs.hidden = false;
     switchTab("unpack");

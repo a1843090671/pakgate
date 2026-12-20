@@ -190,10 +190,15 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
         PROG_TOTAL.store(total, Ordering::Relaxed);
     };
 
-    let pw_opt = if password.is_empty() { None } else { Some(password) };
+    // 密码候选：密码框里的在最前，后面是密码本（JS 用换行拼起来）；都为空就只试「无密码」
+    let candidates: Vec<&str> = password
+        .split('\n')
+        .map(|s| s.strip_suffix('\r').unwrap_or(s))
+        .filter(|s| !s.is_empty())
+        .collect();
     let mut attempts: Vec<Option<&str>> = vec![None];
-    if let Some(p) = pw_opt {
-        attempts.push(Some(p));
+    for p in &candidates {
+        attempts.push(Some(*p));
     }
     let mut last_err: Option<NegError> = None;
     let mut opened: Option<ops::UnpackInfo> = None;
@@ -217,7 +222,11 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
         Some(i) => i,
         None => {
             let e = last_err.unwrap_or_else(|| NegError::Io("打不开这个文件".into()));
-            let msg = friendly_error(&e, pw_opt.is_some());
+            let msg = if candidates.len() > 1 && ops::looks_like_password(&e) {
+                format!("试了 {} 个密码都不对，打不开。", candidates.len())
+            } else {
+                friendly_error(&e, !candidates.is_empty())
+            };
             return err_json(e.code(), &msg);
         }
     };
@@ -581,6 +590,13 @@ mod tests {
         let j = unpack_impl(e, "", "open sesame", o);
         assert!(j.contains("\"ok\":true"), "{j}");
         assert_eq!(find_file(&out2.join("withpw"), "a.txt").unwrap(), b"alpha content alpha content");
+
+        // 密码本：多个密码用换行拼起来，前面的不对会自动往后试
+        let j = unpack_impl(e, "", "wrong1\nwrong2\nopen sesame", o);
+        assert!(j.contains("\"ok\":true"), "{j}");
+        let j = unpack_impl(e, "", "bad1\nbad2", o);
+        assert!(j.contains("\"ok\":false"), "{j}");
+        assert!(jstr_field(&j, "error").contains("2 个密码"), "{j}");
     }
 
     #[test]
