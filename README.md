@@ -65,26 +65,18 @@
 
 ## 安卓 App（可选）
 
-嫌浏览器里选文件麻烦，可以装个约 4.9 MB 的 App（内置 Rust 原生内核）：
+嫌浏览器里选文件麻烦，可以装个约 2.5 MB 的 App（内置 Rust 原生内核，解包 + 打包都有）：
 
-**下载：[pakgate-android-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.4.apk)**
+**下载：[pakgate-android-full-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.1.4.apk)**
 
 - 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
 - 内置原生内核（[`android/jni/`](android/jni/) 交叉编译成 `libpakgate_jni.so`）：除了 pakgate 包，还能解 **zip / 7z / rar / tar / tar.gz / bz2 / xz / zst / lz4** 以及单文件 **gz / bz2 / xz / zst / lz4**，有密码的填上密码即可
 - 选包走系统文件选择器；解压结果直接写到「下载/pakgate/」下的文件夹（单文件包就是那个文件），解完可以直接点「打开」
 - 原生内核需要先把包拷一份到缓存再解，请预留约「压缩包 + 解压结果」的临时空间，解完自动清理
 - 需要 Android 10 及以上；内置 arm64-v8a 和 armeabi-v7a 两套原生库（64 位、32 位手机都能用原生内核）；万一原生库加载失败，页面会直接显示原因并退回网页版内核（只解 pakgate 包、结果是 zip）
-- 只解包，不能打包
+- 也能打包：选一个文件夹（或几个文件）→ 打成 **`.engine` + `.neg`** 一对，可选密码、可选极速 LZ4；产物和电脑打的格式完全一致，电脑上的 pakgate 能解（手机上不出 `.exe` 门和 zstd，那两样在电脑上打）
 - 源码在 [`android/`](android/)：`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio；`android/jni/` 是原生内核，用 `build_native.ps1` + NDK 交叉编译
 - 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
-
-**完整版（能打包）**：[pakgate-android-full-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.1.4.apk)
-
-包名是 `com.pakgate.full`，和上面那个可以同时装。同样内置原生内核，能解通用压缩包。多出来的能力：
-
-- 选一个文件夹（或几个文件）→ 直接打成 **`.engine` + `.neg`** 一对，可选密码、可选极速 LZ4
-- 打包全程在手机上算（BLAKE3 校验值、LZ4、AES-CTR），产物和电脑打的格式完全一致，电脑上的 pakgate 能解
-- 手机上不出「双击即开」的 `.exe`（那需要 Windows 启动器）；zstd 也只在电脑上打
 - 浏览器里也能用这套打包逻辑：打开网页加个 `?pack=1` 就会出现「打包」页，产物一样
 
 ## 为什么做这个

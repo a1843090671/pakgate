@@ -85,7 +85,8 @@ if ($JniLibs) {
             $abi = Split-Path -Leaf $so.DirectoryName
             $entryName = "lib/$abi/$($so.Name)"
             Write-Host "    $entryName"
-            $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::NoCompression)
+            # 清单开了 extractNativeLibs=true，系统安装时会解压，所以 .so 压缩存放能把 APK 体积减半
+            $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::Optimal)
             $stream = $entry.Open()
             try {
                 $bytes = [System.IO.File]::ReadAllBytes($so.FullName)

@@ -276,7 +276,7 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
-    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.4.apk">只解包版</a> · <a href="pakgate-android-full-0.1.4.apk">完整版（能打包）</a><br></span>
+    <span id="apkLine">安卓手机：<a href="pakgate-android-full-0.1.4.apk">下载 APK（解包 + 打包）</a><br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -2271,7 +2271,7 @@ const PG = (() => {
   }
 
   function switchTab(which) {
-    // 只解包版和普通网页里没有打包入口，防止误切过去
+    // 普通网页（没带 ?pack=1）里没有打包入口，防止误切过去
     if (which === "pack" && !packSupported()) which = "unpack";
     el.tabUnpack.classList.toggle("active", which === "unpack");
     el.tabPack.classList.toggle("active", which === "pack");
