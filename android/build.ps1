@@ -9,7 +9,8 @@ param(
     [string]$Version = "0.1.1",
     [int]$VersionCode = 1,
     [string]$Manifest = "AndroidManifest.xml",
-    [string]$OutName = ""
+    [string]$OutName = "",
+    [string]$JniLibs = ""
 )
 
 $ErrorActionPreference = "Stop"
@@ -73,8 +74,29 @@ try {
     } finally { $stream.Close() }
 } finally { $zip.Dispose() }
 
+if ($JniLibs) {
+    if (-not (Test-Path $JniLibs)) { throw "找不到原生库目录：$JniLibs" }
+    Write-Host "==> 塞进原生库（libpakgate_jni.so）"
+    $soFiles = @(Get-ChildItem $JniLibs -Recurse -Filter "lib*.so")
+    if (-not $soFiles.Count) { throw "原生库目录里没有 .so：$JniLibs" }
+    $zip = [System.IO.Compression.ZipFile]::Open($apkPath, "Update")
+    try {
+        foreach ($so in $soFiles) {
+            $abi = Split-Path -Leaf $so.DirectoryName
+            $entryName = "lib/$abi/$($so.Name)"
+            Write-Host "    $entryName"
+            $entry = $zip.CreateEntry($entryName, [System.IO.Compression.CompressionLevel]::NoCompression)
+            $stream = $entry.Open()
+            try {
+                $bytes = [System.IO.File]::ReadAllBytes($so.FullName)
+                $stream.Write($bytes, 0, $bytes.Length)
+            } finally { $stream.Close() }
+        }
+    } finally { $zip.Dispose() }
+}
+
 Write-Host "==> 对齐"
-& (Join-Path $BuildTools "zipalign.exe") -f 4 $apkPath (Join-Path $work "app-aligned.apk")
+& (Join-Path $BuildTools "zipalign.exe") -f -p 4 $apkPath (Join-Path $work "app-aligned.apk")
 if ($LASTEXITCODE -ne 0) { throw "zipalign 失败" }
 
 $ks = Join-Path $root "pakgate.p12"

@@ -65,20 +65,22 @@
 
 ## 安卓 App（可选）
 
-嫌浏览器里选文件麻烦，可以装个约 110 KB 的小 App：
+嫌浏览器里选文件麻烦，可以装个约 5.7 MB 的 App（内置 Rust 原生内核）：
 
-**下载：[pakgate-android-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.4.apk)**
+**下载：[pakgate-android-0.1.5.apk](https://a1843090671.github.io/pakgate/pakgate-android-0.1.5.apk)**
 
 - 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
-- 选包走系统文件选择器；解包结果存到「下载/pakgate/」，解完可以直接点「打开」
-- 需要 Android 10 及以上；没上架应用商店，安装时系统会提示「未知来源应用」，允许即可
+- 内置原生内核（[`android/jni/`](android/jni/) 交叉编译成 `libpakgate_jni.so`）：除了 pakgate 包，还能解 **zip / 7z / rar / tar / tar.gz / bz2 / xz / zst / lz4** 以及单文件 **gz / bz2 / xz / zst / lz4**，有密码的填上密码即可
+- 选包走系统文件选择器；解压结果直接写到「下载/pakgate/」下的文件夹（单文件包就是那个文件），解完可以直接点「打开」
+- 原生内核需要先把包拷一份到缓存再解，请预留约「压缩包 + 解压结果」的临时空间，解完自动清理
+- 需要 Android 10 及以上（arm64-v8a / x86_64；32 位老机型会自动退回网页版内核，只能解 pakgate 包）
 - 只解包，不能打包
-- 源码在 [`android/`](android/)，`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio
+- 源码在 [`android/`](android/)：`build.ps1` 直接调 aapt2 / javac / d8 / apksigner 构建，不需要 Android Studio；`android/jni/` 是原生内核，用 `build_native.ps1` + NDK 交叉编译
 - 签名密钥是 `android/pakgate.p12`（口令 `pakgate`）：发布升级包必须用同一把，别删
 
-**完整版（能打包）**：[pakgate-android-full-0.2.1.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.1.apk)
+**完整版（能打包）**：[pakgate-android-full-0.2.2.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.2.2.apk)
 
-包名是 `com.pakgate.full`，和上面那个可以同时装。多出来的能力：
+包名是 `com.pakgate.full`，和上面那个可以同时装。同样内置原生内核，能解通用压缩包。多出来的能力：
 
 - 选一个文件夹（或几个文件）→ 直接打成 **`.engine` + `.neg`** 一对，可选密码、可选极速 LZ4
 - 打包全程在手机上算（BLAKE3 校验值、LZ4、AES-CTR），产物和电脑打的格式完全一致，电脑上的 pakgate 能解

@@ -28,11 +28,17 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 
 import java.io.ByteArrayInputStream;
+import java.io.File;
+import java.io.FileInputStream;
+import java.io.FileOutputStream;
 import java.io.IOException;
 import java.io.InputStream;
 import java.io.OutputStream;
+import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.HashMap;
+import java.util.LinkedHashMap;
+import java.util.List;
 import java.util.Map;
 
 public class MainActivity extends Activity {
@@ -55,6 +61,27 @@ public class MainActivity extends Activity {
     // 打包时按顺序读文件：每个文件一个流，读完就关
     private final Map<String, InputStream> readers = new HashMap<>();
     private int readerSeq = 0;
+
+    // 原生内核（libpakgate_jni.so）：解 pakgate 包和 zip/7z/rar/tar/gz 等通用格式
+    private static boolean nativeOk = false;
+    static {
+        try {
+            System.loadLibrary("pakgate_jni");
+            nativeOk = true;
+        } catch (Throwable t) {
+            nativeOk = false;
+        }
+    }
+    private static native String nativeVersion();
+    private static native String nativeProgress();
+    private static native String nativeInspect(String pkgPath, String keyPath);
+    private static native String nativeUnpack(String pkgPath, String keyPath, String password, String outRoot);
+
+    // 最近一次选中的文件：显示名 -> content:// 地址
+    private final Object pickLock = new Object();
+    private final Map<String, Uri> pickedUris = new LinkedHashMap<>();
+    // 已经拷进 cacheDir/in 的临时文件：显示名 -> 本地路径
+    private final Map<String, String> staged = new HashMap<>();
 
     @Override
     protected void onCreate(Bundle state) {
@@ -177,10 +204,275 @@ public class MainActivity extends Activity {
                 result = new Uri[]{data.getData()};
             }
         }
+        // 先记下选中的文件再回调页面：页面拿到文件后可能马上调原生接口
+        if (result != null) {
+            recordPicked(result);
+        }
         if (fileCallback != null) {
             fileCallback.onReceiveValue(result);
             fileCallback = null;
         }
+    }
+
+    // 记住选中的文件（钥匙是单独一次选的，所以按名字累积，不清空之前的包）
+    private void recordPicked(Uri[] uris) {
+        synchronized (pickLock) {
+            for (Uri u : uris) {
+                String n = displayName(u);
+                if (n == null || n.isEmpty()) continue;
+                String old = staged.remove(n);
+                if (old != null) {
+                    new File(old).delete();
+                }
+                pickedUris.put(n, u);
+            }
+        }
+    }
+
+    private String displayName(Uri uri) {
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(uri,
+                    new String[]{android.provider.OpenableColumns.DISPLAY_NAME}, null, null, null);
+            if (c != null && c.moveToFirst() && !c.isNull(0)) {
+                String n = c.getString(0);
+                if (n != null && !n.isEmpty()) return safeName(n);
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        String seg = uri.getLastPathSegment();
+        if (seg == null || seg.isEmpty()) return null;
+        int slash = Math.max(seg.lastIndexOf('/'), seg.lastIndexOf(':'));
+        if (slash >= 0 && slash + 1 < seg.length()) seg = seg.substring(slash + 1);
+        return safeName(seg);
+    }
+
+    private static String safeName(String name) {
+        String s = name.replace('/', '_').replace('\\', '_').replace("\u0000", "");
+        if (s.isEmpty() || ".".equals(s) || "..".equals(s)) return "file";
+        return s;
+    }
+
+    private Uri resolvePicked(String name) {
+        synchronized (pickLock) {
+            Uri u = pickedUris.get(name);
+            if (u != null) return u;
+            for (Map.Entry<String, Uri> e : pickedUris.entrySet()) {
+                if (e.getKey().equalsIgnoreCase(name)) return e.getValue();
+            }
+            return null;
+        }
+    }
+
+    // 把选中的 content:// 拷进 cacheDir/in（原生内核只认文件路径）；同一个文件只拷一次
+    private String stageInput(String name) {
+        if (name == null || name.isEmpty()) return null;
+        synchronized (pickLock) {
+            String done = staged.get(name);
+            if (done != null && new File(done).exists()) return done;
+        }
+        Uri uri = resolvePicked(name);
+        if (uri == null) return null;
+        File dir = new File(getCacheDir(), "in");
+        boolean fresh = false;
+        synchronized (pickLock) {
+            if (staged.isEmpty()) fresh = true;
+        }
+        if (fresh) deleteTree(dir);
+        if (!dir.exists() && !dir.mkdirs()) return null;
+        File dst = new File(dir, safeName(name));
+        File tmp = new File(dir, safeName(name) + ".part");
+        try (InputStream in = getContentResolver().openInputStream(uri);
+             OutputStream out = new FileOutputStream(tmp)) {
+            if (in == null) return null;
+            byte[] buf = new byte[1 << 20];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        } catch (Exception e) {
+            tmp.delete();
+            return null;
+        }
+        if (dst.exists()) dst.delete();
+        if (!tmp.renameTo(dst)) {
+            tmp.delete();
+            return null;
+        }
+        synchronized (pickLock) {
+            staged.put(name, dst.getAbsolutePath());
+        }
+        return dst.getAbsolutePath();
+    }
+
+    private static void deleteTree(File f) {
+        if (f == null || !f.exists()) return;
+        File[] kids = f.listFiles();
+        if (kids != null) {
+            for (File k : kids) deleteTree(k);
+        }
+        f.delete();
+    }
+
+    private static String guessMime(String name) {
+        String lower = name.toLowerCase();
+        if (lower.endsWith(".txt") || lower.endsWith(".md") || lower.endsWith(".log")) return "text/plain";
+        if (lower.endsWith(".jpg") || lower.endsWith(".jpeg")) return "image/jpeg";
+        if (lower.endsWith(".png")) return "image/png";
+        if (lower.endsWith(".gif")) return "image/gif";
+        if (lower.endsWith(".webp")) return "image/webp";
+        if (lower.endsWith(".mp4")) return "video/mp4";
+        if (lower.endsWith(".mp3")) return "audio/mpeg";
+        if (lower.endsWith(".pdf")) return "application/pdf";
+        if (lower.endsWith(".zip")) return "application/zip";
+        if (lower.endsWith(".apk")) return "application/vnd.android.package-archive";
+        return "application/octet-stream";
+    }
+
+    // 把一个本地文件写进 MediaStore 的「下载/pakgate/...」，返回 content:// 地址
+    private String publishFile(File f, String name, String relPath) {
+        Uri uri = null;
+        try {
+            ContentValues cv = new ContentValues();
+            cv.put(MediaStore.MediaColumns.DISPLAY_NAME, name);
+            cv.put(MediaStore.MediaColumns.MIME_TYPE, guessMime(name));
+            cv.put(MediaStore.MediaColumns.RELATIVE_PATH, relPath);
+            cv.put(MediaStore.MediaColumns.IS_PENDING, 1);
+            uri = getContentResolver().insert(MediaStore.Downloads.EXTERNAL_CONTENT_URI, cv);
+            if (uri == null) return "";
+            try (InputStream in = new FileInputStream(f);
+                 OutputStream out = getContentResolver().openOutputStream(uri)) {
+                if (out == null) {
+                    getContentResolver().delete(uri, null, null);
+                    return "";
+                }
+                byte[] buf = new byte[1 << 20];
+                int n;
+                while ((n = in.read(buf)) > 0) {
+                    out.write(buf, 0, n);
+                }
+                out.flush();
+            }
+            ContentValues done = new ContentValues();
+            done.put(MediaStore.MediaColumns.IS_PENDING, 0);
+            getContentResolver().update(uri, done, null, null);
+            return uri.toString();
+        } catch (Exception e) {
+            if (uri != null) {
+                try {
+                    getContentResolver().delete(uri, null, null);
+                } catch (Exception ignored) {
+                }
+            }
+            return "";
+        }
+    }
+
+    // 把解压出来的目录整个发布到「下载/pakgate/<name>/...」；返回 {成功数, 失败数}
+    private int[] publishDir(File root, File dir, String relPath) {
+        int ok = 0;
+        int bad = 0;
+        File[] kids = dir.listFiles();
+        if (kids == null) return new int[]{0, 0};
+        Arrays.sort(kids, (a, b) -> a.getName().compareTo(b.getName()));
+        for (File k : kids) {
+            if (k.isDirectory()) {
+                int[] sub = publishDir(root, k, relPath + "/" + k.getName());
+                ok += sub[0];
+                bad += sub[1];
+            } else if (k.isFile()) {
+                if (publishFile(k, k.getName(), relPath).isEmpty()) bad++;
+                else ok++;
+            }
+        }
+        return new int[]{ok, bad};
+    }
+
+    private String doNativeUnpack(String pkgName, String keyName, String password) throws Exception {
+        String pkgPath = stageInput(pkgName);
+        if (pkgPath == null) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("读不到选中的文件，重新选一下") + "}";
+        }
+        String keyPath = "";
+        if (keyName != null && !keyName.isEmpty()) {
+            String kp = stageInput(keyName);
+            if (kp == null) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote("读不到钥匙文件，重新选一下") + "}";
+            }
+            keyPath = kp;
+        }
+        File outRoot = new File(getCacheDir(), "out");
+        deleteTree(outRoot);
+        if (!outRoot.mkdirs()) {
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
+        }
+        String raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
+                outRoot.getAbsolutePath());
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            deleteTree(outRoot);
+            return raw;
+        }
+        String kind = res.optString("kind", "archive");
+        String name = safeName(res.optString("name", "output"));
+        String outPath = res.optString("out", "");
+        JSONObject done = new JSONObject();
+        done.put("ok", true);
+        done.put("kind", kind);
+        done.put("format", res.optString("format", ""));
+        done.put("name", name);
+        done.put("files", res.optLong("files", 0));
+        done.put("dirs", res.optLong("dirs", 0));
+        done.put("size", res.optLong("size", 0));
+        done.put("elapsedMs", res.optLong("elapsedMs", 0));
+        if ("archive".equals(kind)) {
+            File dir = new File(outPath);
+            String rel = Environment.DIRECTORY_DOWNLOADS + "/pakgate/" + name;
+            int[] stat = publishDir(dir, dir, rel);
+            done.put("savedFiles", stat[0]);
+            done.put("savedTo", "下载/pakgate/" + name + "/");
+            if (stat[0] == 0 && res.optLong("files", 0) > 0) {
+                done.put("ok", false);
+                done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
+                deleteTree(outRoot);
+                return done.toString();
+            }
+            if (stat[1] > 0) {
+                done.put("warn", "有 " + stat[1] + " 个文件没能保存。");
+            }
+        } else {
+            File file = new File(outPath);
+            String uri = publishFile(file, name, Environment.DIRECTORY_DOWNLOADS + "/pakgate");
+            if (uri.isEmpty()) {
+                done.put("ok", false);
+                done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
+                deleteTree(outRoot);
+                return done.toString();
+            }
+            done.put("uri", uri);
+            done.put("savedTo", "下载/pakgate/" + name);
+        }
+        // 成功：清掉临时输入和输出，释放缓存空间
+        deleteTree(outRoot);
+        File inDir = new File(getCacheDir(), "in");
+        deleteTree(inDir);
+        synchronized (pickLock) {
+            staged.clear();
+        }
+        return done.toString();
+    }
+
+    private void deliverNativeResult(final String json) {
+        runOnUiThread(() -> {
+            if (web != null) {
+                web.evaluateJavascript(
+                        "window.__pgNativeResult && window.__pgNativeResult(" +
+                                JSONObject.quote(json) + ")", null);
+            }
+        });
     }
 
     // 把选中的文件夹整个列出来（含空目录），交给页面去打包
@@ -291,7 +583,64 @@ public class MainActivity extends Activity {
         // 页面靠这个决定要不要显示「打包」页：只有完整版（包名带 .full）才给打包
         @JavascriptInterface
         public String features() {
-            return "com.pakgate.full".equals(getPackageName()) ? "unpack,pack" : "unpack";
+            String base = "com.pakgate.full".equals(getPackageName()) ? "unpack,pack" : "unpack";
+            return nativeOk ? base + ",native" : base;
+        }
+
+        @JavascriptInterface
+        public String nativeVersion() {
+            if (!nativeOk) return "";
+            try {
+                return MainActivity.nativeVersion();
+            } catch (Throwable t) {
+                return "";
+            }
+        }
+
+        @JavascriptInterface
+        public String nativeProgress() {
+            if (!nativeOk) return "0,0";
+            try {
+                return MainActivity.nativeProgress();
+            } catch (Throwable t) {
+                return "0,0";
+            }
+        }
+
+        // JS 同步调用：把选中的文件拷进缓存并识别格式（通用压缩包走这里兜底）
+        @JavascriptInterface
+        public String nativeInspect(String pkgName, String keyName) {
+            if (!nativeOk) return "{\"ok\":false,\"error\":\"原生内核没有加载\"}";
+            try {
+                String pkg = stageInput(pkgName);
+                if (pkg == null) return "{\"ok\":false,\"error\":\"读不到选中的文件\"}";
+                String key = "";
+                if (keyName != null && !keyName.isEmpty()) {
+                    String k = stageInput(keyName);
+                    if (k != null) key = k;
+                }
+                return MainActivity.nativeInspect(pkg, key);
+            } catch (Throwable t) {
+                return "{\"ok\":false,\"error\":" + JSONObject.quote("识别失败：" + t) + "}";
+            }
+        }
+
+        // JS 发起解包：立刻返回，后台线程跑，完成后回调 window.__pgNativeResult(json)
+        @JavascriptInterface
+        public void nativeUnpack(final String pkgName, final String keyName, final String password) {
+            if (!nativeOk) {
+                deliverNativeResult("{\"ok\":false,\"error\":\"原生内核没有加载\"}");
+                return;
+            }
+            new Thread(() -> {
+                String json;
+                try {
+                    json = doNativeUnpack(pkgName, keyName, password);
+                } catch (Throwable t) {
+                    json = "{\"ok\":false,\"error\":" + JSONObject.quote("解包出错：" + t) + "}";
+                }
+                deliverNativeResult(json);
+            }).start();
         }
 
         @JavascriptInterface

@@ -11,10 +11,17 @@ path = "src/lib.rs"
 [[bin]]
 name = "pakgate"
 path = "src/bin/pakgate.rs"
+required-features = ["gui"]
 
 [[bin]]
 name = "pakgate-opener"
 path = "src/bin/opener.rs"
+required-features = ["gui"]
+
+[features]
+default = ["gui"]
+# 桌面界面（eframe/rfd）；安卓 JNI 版只要核心，关掉它就不拉 GUI 依赖
+gui = ["dep:eframe", "dep:rfd"]
 
 [dependencies]
 aes = "0.8"
@@ -22,14 +29,14 @@ blake3 = { version = "1", features = ["rayon"] }
 bzip2 = "0.4"
 clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
-eframe = "0.29"
+eframe = { version = "0.29", optional = true }
 flate2 = "1"
 getrandom = "0.2"
 lz4_flex = "0.11"
 lzma-rs = "0.3"
 pbkdf2 = "0.12"
 rayon = "1"
-rfd = "0.15"
+rfd = { version = "0.15", optional = true }
 sevenz-rust = { version = "0.6", features = ["aes256"] }
 sha2 = "0.10"
 tar = "0.4"

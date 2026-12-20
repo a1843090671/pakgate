@@ -267,15 +267,16 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
     <summary>它能解什么、不能解什么</summary>
     <div class="body">
       <p><b>能解</b>：pakgate v4 的包——双击即开的 <code>.exe</code>、放大包拆出来的 <code>.negdata</code>、上锁的 <code>.engine</code> + <code>.neg</code> 钥匙。压缩方式支持不压缩、LZ4 帧、极速 LZ4 分块、zstd 分块。</p>
-      <p><b>不能解</b>：普通 zip / 7z / rar（那是别的格式）；上锁的包如果两个文件只选了一个也不行——<code>.negdata</code> 和 <code>.neg</code> 都要有。</p>
-      <p><b>体积</b>：解包全程在内存里进行，手机上建议 <b>1.5GB 以内</b>。更大的包请用电脑上的 pakgate 双击解。</p>
-      <p><b>输出</b>：结果是一个 <code>.zip</code>（不压缩，只打包结构），用手机自带的文件管理器或任意解压 App 都能打开。</p>
+      <p><b>通用压缩包</b>：安卓 App 内置原生内核，还能解 <code>zip</code>、<code>7z</code>、<code>rar</code>、<code>tar</code>、<code>tar.gz / bz2 / xz / zst / lz4</code>，以及单文件的 <code>gz / bz2 / xz / zst / lz4</code>；有密码的填上密码即可。网页版只解 pakgate 包。</p>
+      <p><b>不能解</b>：分卷压缩包；上锁的 pakgate 包如果两个文件只选了一个也不行——<code>.engine</code> 和 <code>.neg</code> 都要有。</p>
+      <p><b>体积</b>：网页版解包全程在内存里进行，建议 <b>1.5GB 以内</b>；安卓 App 走原生内核，需要预留约「压缩包 + 解压结果」的临时空间，解完自动清理。</p>
+      <p><b>输出</b>：安卓 App 直接把结果写到「下载/pakgate/」下的文件夹（单文件包直接是那个文件）；网页版则输出一个 <code>.zip</code>（不压缩，只打包结构）。</p>
     </div>
   </details>
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
-    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.4.apk">只解包版</a> · <a href="pakgate-android-full-0.2.1.apk">完整版（能打包）</a><br></span>
+    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.5.apk">只解包版</a> · <a href="pakgate-android-full-0.2.2.apk">完整版（能打包）</a><br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -1731,8 +1732,12 @@ const PG = (() => {
     el.preStatus.textContent = "";
     el.preStatus.className = "status";
     el.bar.style.width = "0%";
+    el.nameField.hidden = false;
+    el.saveBtn.hidden = false;
     el.dropTitle.textContent = "选择要打开的包";
-    el.dropHint.textContent = "点这里选文件，或把包拖进来（.exe / .negdata / .engine）";
+    el.dropHint.textContent = nativeReady()
+      ? "点这里选文件（pakgate 包，或 zip / 7z / rar / tar / gz 等）"
+      : "点这里选文件，或把包拖进来（.exe / .negdata / .engine）";
     el.unpackBtn.disabled = true;
     if (hard !== false) el.pkg.value = "";
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1740,6 +1745,7 @@ const PG = (() => {
 
   function ready() {
     if (!st.pkg || !st.info || st.busy) return false;
+    if (st.info.nativeLegacy) return true;
     if (st.info.locked && !st.key) return false;
     if (st.info.locked && st.keyInfo && st.keyInfo.size !== st.info.len) return false;
     if (st.info.password && !el.pw.value) return false;
@@ -1750,6 +1756,14 @@ const PG = (() => {
     const info = st.info;
     el.unpackBtn.disabled = !ready();
     if (!info) return;
+    if (info.nativeLegacy) {
+      el.pwField.hidden = false;
+      el.pw.placeholder = "有密码就填，没有留空";
+      el.infoProt.innerHTML = tag("原生解压 · " + info.format, "ok");
+      el.preStatus.textContent = "都齐了，点「开始解包」。";
+      el.preStatus.className = "status ok";
+      return;
+    }
     // 钥匙已经拿在手上时，它自己会说要不要密码
     const needsPw = info.locked ? (st.keyInfo ? st.keyInfo.password : true) : info.password;
     el.pwField.hidden = !needsPw;
@@ -1835,6 +1849,29 @@ const PG = (() => {
       el.pw.placeholder = hit.info.locked ? "如果钥匙设过密码就填上" : "输入密码";
       refresh();
     } catch (e) {
+      // 不是 pakgate 包：安卓 App 里让原生内核看看是不是 zip / 7z / rar / tar / gz 等通用格式
+      if (nativeReady()) {
+        const nat = await nativeInspectFiles(all);
+        if (nat) {
+          st.pkg = nat.file;
+          st.info = { nativeLegacy: true, format: nat.format, note: nat.note, locked: false, password: false };
+          st.key = null;
+          st.keyInfo = null;
+          el.dropTitle.textContent = "已选中：" + nat.file.name;
+          el.dropHint.textContent = "想换一个？再点这里重新选";
+          el.infoCard.hidden = false;
+          el.infoName.textContent = nat.file.name;
+          el.infoSize.textContent = human(nat.file.size || 0);
+          el.infoKind.textContent = nat.format + " 压缩包（原生解压）";
+          el.infoComp.textContent = nat.note || "原生内核 · 支持 zip / 7z / rar / tar / gz 等";
+          el.keyField.hidden = true;
+          el.pwField.hidden = false;
+          el.pw.placeholder = "有密码就填，没有留空";
+          el.pw.value = "";
+          refresh();
+          return;
+        }
+      }
       st.pkg = null;
       st.info = null;
       fail(e.message || String(e));
@@ -1851,6 +1888,11 @@ const PG = (() => {
     el.doneCard.hidden = true;
     el.bar.style.width = "0%";
     el.runStatus.textContent = "准备中…";
+
+    if (nativeReady()) {
+      runNative();
+      return;
+    }
 
     const t0 = Date.now();
     try {
@@ -1894,6 +1936,8 @@ const PG = (() => {
     const ms = Math.max(wall, res.elapsed);
     el.doneTime.textContent = (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " 秒";
     el.outName.value = res.name;
+    el.nameField.hidden = false;
+    el.saveBtn.hidden = false;
     el.saveBtn.textContent = res.kind === "archive" ? "保存 zip" : "保存文件";
     el.openRow.hidden = true;
     st.savedUri = null;
@@ -1928,6 +1972,132 @@ const PG = (() => {
   function hasApp() {
     return typeof window.PGAndroid === "object" && window.PGAndroid !== null &&
       typeof window.PGAndroid.saveStart === "function";
+  }
+
+  // 安卓 App 里带了原生内核（libpakgate_jni.so）才走原生解包
+  function nativeReady() {
+    try {
+      return hasApp() &&
+        typeof window.PGAndroid.nativeUnpack === "function" &&
+        typeof window.PGAndroid.features === "function" &&
+        String(window.PGAndroid.features()).indexOf("native") >= 0;
+    } catch (e) {
+      return false;
+    }
+  }
+
+  // 让原生内核认一下选中的文件（pakgate 包由 JS 读尾注，认不出时才来这里兜底）
+  async function nativeInspectFiles(files) {
+    const all = Array.from(files || []);
+    if (!all.length) return null;
+    const cands = all.filter((f) => !/\.neg$/i.test(f.name || "") && f.size !== 1024);
+    const list = cands.length ? cands : all;
+    el.preStatus.textContent = "正在识别格式…";
+    el.preStatus.className = "status";
+    await new Promise((r) => setTimeout(r, 30));
+    for (const f of list.slice(0, 6)) {
+      let raw = "";
+      try {
+        raw = window.PGAndroid.nativeInspect(f.name, "");
+      } catch (e) {
+        raw = "";
+      }
+      if (!raw) continue;
+      let j;
+      try {
+        j = JSON.parse(raw);
+      } catch (e) {
+        continue;
+      }
+      if (j && j.ok && j.pakgate === false) {
+        return { file: f, format: j.format || "压缩包", note: j.note || "" };
+      }
+    }
+    el.preStatus.textContent = "";
+    return null;
+  }
+
+  let nativeTimer = 0;
+
+  // 原生解包：Java 后台线程干活，这里轮询进度，完成后走 window.__pgNativeResult
+  function runNative() {
+    const t0 = Date.now();
+    const pkgName = st.pkg && st.pkg.name ? st.pkg.name : "";
+    const keyName = st.key && st.key.name ? st.key.name : "";
+    const pw = el.pw.value || "";
+    let finished = false;
+    el.runStatus.textContent = "原生内核准备中…";
+
+    const finish = (raw) => {
+      if (finished) return;
+      finished = true;
+      clearInterval(nativeTimer);
+      window.__pgNativeResult = null;
+      let j;
+      try {
+        j = typeof raw === "string" ? JSON.parse(raw) : raw;
+      } catch (e) {
+        j = { ok: false, error: "结果解析失败" };
+      }
+      st.busy = false;
+      el.unpackBtn.disabled = !ready();
+      if (!j || !j.ok) {
+        fail((j && j.error) || "解包失败");
+        el.infoCard.hidden = false;
+        el.unpackBtn.disabled = !ready();
+        return;
+      }
+      showNativeDone(j, Date.now() - t0);
+    };
+
+    window.__pgNativeResult = (raw) => finish(raw);
+    nativeTimer = setInterval(() => {
+      let p = "";
+      try {
+        p = window.PGAndroid.nativeProgress();
+      } catch (e) {
+        p = "";
+      }
+      if (!p) return;
+      const parts = String(p).split(",");
+      const done = parseInt(parts[0], 10) || 0;
+      const total = parseInt(parts[1], 10) || 0;
+      if (total > 0) {
+        const pct = Math.min(100, Math.floor((done / total) * 100));
+        el.bar.style.width = pct + "%";
+        el.runStatus.textContent = "正在解包 " + pct + "% · " + human(done) + " / " + human(total);
+      } else {
+        el.runStatus.textContent = "正在解包…（大文件先拷进缓存，稍等）";
+      }
+    }, 120);
+
+    try {
+      window.PGAndroid.nativeUnpack(pkgName, keyName, pw);
+    } catch (e) {
+      finish(JSON.stringify({ ok: false, error: "调用原生解包失败：" + (e.message || e) }));
+    }
+  }
+
+  function showNativeDone(j, wall) {
+    el.runCard.hidden = true;
+    el.doneCard.hidden = false;
+    el.bar.style.width = "100%";
+    const isArchive = j.kind === "archive";
+    el.doneKind.textContent = isArchive ? "文件夹（原生解压）" : "单文件（原生解压）";
+    el.doneFiles.textContent = isArchive ? j.files + " 个文件 / " + j.dirs + " 个目录" : "1 个文件";
+    el.doneSize.textContent = human(j.size || 0);
+    const ms = Math.max(wall, j.elapsedMs || 0);
+    el.doneTime.textContent = (ms / 1000).toFixed(ms < 10000 ? 2 : 1) + " 秒";
+    el.nameField.hidden = true;
+    el.saveBtn.hidden = true;
+    st.result = null;
+    st.savedUri = j.uri || null;
+    el.openRow.hidden = !st.savedUri;
+    el.doneTip.className = "status ok";
+    let tip = "已存到「" + (j.savedTo || "下载/pakgate") + "」。去文件管理器找，或者用其它 App 打开。";
+    if (j.warn) tip += " " + j.warn;
+    el.doneTip.textContent = tip;
+    el.doneCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
 
   // 安卓 App 里：分块交给原生写进「下载/pakgate」，不经过浏览器下载
@@ -2401,6 +2571,9 @@ const PG = (() => {
   if (hasApp()) {
     const line = $("apkLine");
     if (line) line.hidden = true;
+  }
+  if (nativeReady()) {
+    el.dropHint.textContent = "点这里选文件（pakgate 包，或 zip / 7z / rar / tar / gz 等）";
   }
   if (packSupported()) {
     el.tabs.hidden = false;

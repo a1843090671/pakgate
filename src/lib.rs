@@ -5,6 +5,7 @@ pub mod cli;
 pub mod crypto;
 pub mod error;
 pub mod format;
+#[cfg(feature = "gui")]
 pub mod gui;
 pub mod legacy_extra;
 pub mod ops;
