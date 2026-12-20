@@ -276,7 +276,7 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
-    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.6.apk">只解包版</a> · <a href="pakgate-android-full-0.2.3.apk">完整版（能打包）</a><br></span>
+    <span id="apkLine">安卓手机：<a href="pakgate-android-0.1.7.apk">只解包版</a> · <a href="pakgate-android-full-0.2.4.apk">完整版（能打包）</a><br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -1735,9 +1735,7 @@ const PG = (() => {
     el.nameField.hidden = false;
     el.saveBtn.hidden = false;
     el.dropTitle.textContent = "选择要打开的包";
-    el.dropHint.textContent = nativeReady()
-      ? "点这里选文件（pakgate 包，或 zip / 7z / rar / tar / gz 等）"
-      : "点这里选文件，或把包拖进来（.exe / .negdata / .engine）";
+    el.dropHint.textContent = defaultDropHint();
     el.unpackBtn.disabled = true;
     if (hard !== false) el.pkg.value = "";
     window.scrollTo({ top: 0, behavior: "smooth" });
@@ -1874,7 +1872,12 @@ const PG = (() => {
       }
       st.pkg = null;
       st.info = null;
-      fail(e.message || String(e));
+      let msg = e.message || String(e);
+      if (hasApp() && !nativeReady()) {
+        const why = nativeDiag();
+        msg += "\n（原生内核没加载上" + (why ? "：" + why : "") + "，只能退回网页版内核）";
+      }
+      fail(msg);
     }
   }
 
@@ -1984,6 +1987,28 @@ const PG = (() => {
     } catch (e) {
       return false;
     }
+  }
+
+  // 原生库没加载上时，App 会把原因告诉我们
+  function nativeDiag() {
+    try {
+      if (hasApp() && typeof window.PGAndroid.nativeError === "function") {
+        return String(window.PGAndroid.nativeError() || "");
+      }
+    } catch (e) {}
+    return "";
+  }
+
+  function defaultDropHint() {
+    if (nativeReady()) {
+      return "点这里选文件（pakgate 包，或 zip / 7z / rar / tar / gz 等）";
+    }
+    if (hasApp()) {
+      const why = nativeDiag();
+      return "原生内核没加载上" + (why ? "（" + why + "）" : "") +
+        "，只能用网页版内核：只解 pakgate 包、较慢、结果是 zip";
+    }
+    return "点这里选文件，或把包拖进来（.exe / .negdata / .engine）";
   }
 
   // 让原生内核认一下选中的文件（pakgate 包由 JS 读尾注，认不出时才来这里兜底）
@@ -2572,9 +2597,7 @@ const PG = (() => {
     const line = $("apkLine");
     if (line) line.hidden = true;
   }
-  if (nativeReady()) {
-    el.dropHint.textContent = "点这里选文件（pakgate 包，或 zip / 7z / rar / tar / gz 等）";
-  }
+  el.dropHint.textContent = defaultDropHint();
   if (packSupported()) {
     el.tabs.hidden = false;
     switchTab("unpack");

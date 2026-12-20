@@ -4,7 +4,7 @@
 
 param(
     [string]$Ndk = "",
-    [string[]]$Abis = @("arm64-v8a", "x86_64"),
+    [string[]]$Abis = @("arm64-v8a", "armeabi-v7a"),
     [string]$OutDir = ""
 )
 
@@ -20,8 +20,9 @@ if (-not (Test-Path $bin)) { throw "找不到 NDK：$Ndk（用 -Ndk 指定，或
 if (-not $OutDir) { $OutDir = Join-Path $root "jni\libs" }
 
 $map = @{
-    "arm64-v8a" = @{ Triple = "aarch64-linux-android"; Prefix = "aarch64-linux-android29" }
-    "x86_64"    = @{ Triple = "x86_64-linux-android";  Prefix = "x86_64-linux-android29" }
+    "arm64-v8a"   = @{ Triple = "aarch64-linux-android";   Prefix = "aarch64-linux-android29" }
+    "armeabi-v7a" = @{ Triple = "armv7-linux-androideabi"; Prefix = "armv7a-linux-androideabi29" }
+    "x86_64"      = @{ Triple = "x86_64-linux-android";    Prefix = "x86_64-linux-android29" }
 }
 
 $env:ANDROID_NDK_HOME = $Ndk

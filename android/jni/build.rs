@@ -17,6 +17,12 @@ fn main() {
             return;
         }
     };
+    // NDK sysroot 里 32 位 ARM 的目录名是 arm-linux-androideabi，不是 Rust 的 armv7-linux-androideabi
+    let sysroot_triple = if target.starts_with("armv7") {
+        "arm-linux-androideabi".to_string()
+    } else {
+        target.clone()
+    };
     let prebuilt = std::path::PathBuf::from(ndk).join("toolchains").join("llvm").join("prebuilt");
     if let Ok(entries) = std::fs::read_dir(&prebuilt) {
         for e in entries.flatten() {
@@ -25,7 +31,7 @@ fn main() {
                 .join("sysroot")
                 .join("usr")
                 .join("lib")
-                .join(&target)
+                .join(&sysroot_triple)
                 .join("libc++abi.a");
             if lib.is_file() {
                 println!("cargo:rustc-link-arg={}", lib.display());

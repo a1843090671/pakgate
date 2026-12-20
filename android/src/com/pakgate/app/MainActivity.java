@@ -64,12 +64,14 @@ public class MainActivity extends Activity {
 
     // 原生内核（libpakgate_jni.so）：解 pakgate 包和 zip/7z/rar/tar/gz 等通用格式
     private static boolean nativeOk = false;
+    private static String nativeLoadError = "";
     static {
         try {
             System.loadLibrary("pakgate_jni");
             nativeOk = true;
         } catch (Throwable t) {
             nativeOk = false;
+            nativeLoadError = t.toString();
         }
     }
     private static native String nativeVersion();
@@ -595,6 +597,12 @@ public class MainActivity extends Activity {
             } catch (Throwable t) {
                 return "";
             }
+        }
+
+        // 原生库没加载上时把原因给页面看（否则会悄悄退回网页版内核，用户不知道）
+        @JavascriptInterface
+        public String nativeError() {
+            return nativeOk ? "" : nativeLoadError;
         }
 
         @JavascriptInterface
