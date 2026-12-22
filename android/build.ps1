@@ -29,6 +29,11 @@ New-Item -ItemType Directory -Force -Path $work, $assets, $outDir | Out-Null
 Write-Host "==> 把网页版塞进 assets（单一来源：docs/index.html）"
 Copy-Item (Join-Path $repo "docs\index.html") (Join-Path $assets "index.html") -Force
 
+Write-Host "==> 塞自解压门模板（打包「不加锁」单文件门用）"
+$openerTpl = Join-Path $root "opener\pakgate-opener.exe"
+if (-not (Test-Path $openerTpl)) { throw "找不到自解压模板：$openerTpl" }
+Copy-Item $openerTpl (Join-Path $assets "pakgate-opener.exe") -Force
+
 Write-Host "==> 编译资源"
 & (Join-Path $BuildTools "aapt2.exe") compile --dir (Join-Path $root "res") -o (Join-Path $work "res.zip")
 if ($LASTEXITCODE -ne 0) { throw "aapt2 compile 失败" }

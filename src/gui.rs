@@ -1445,14 +1445,24 @@ impl App {
                         if matches!(ops::sfx_info(engine), Some(i) if !i.locked) {
                             // 双击即开的包，本来就不需要钥匙
                             if ops::sfx_info(engine).map(|i| i.password).unwrap_or(false) {
-                                self.tr(
-                                    "这个包有密码，填上后点「开！」",
-                                    "password-protected — fill it in, then hit OPEN!",
-                                )
+                                let n = Self::book_list(&self.pwbook_text).len();
+                                if n > 0 {
+                                    tfmt!(
+                                        en,
+                                        "这个包有密码，点「开！」会用密码本里的 {} 个密码挨个试",
+                                        "password-protected — OPEN! will try the {} passwords in your book",
+                                        n
+                                    )
+                                } else {
+                                    self.tr(
+                                        "这个包有密码，填上后点「开！」，也可以先存进下方密码本",
+                                        "password-protected — fill it in and hit OPEN!, or save it into the book below first",
+                                    )
+                                    .to_string()
+                                }
                             } else {
-                                self.tr("可以还原，不需要钥匙", "ready to open — no key needed")
+                                self.tr("可以还原，不需要钥匙", "ready to open — no key needed").to_string()
                             }
-                            .to_string()
                         } else if self.key.is_some() {
                             if self.key_is_dir {
                                 self.tr(
@@ -1810,9 +1820,10 @@ impl App {
 
     fn action_button(&mut self, ui: &mut egui::Ui, ctx: &egui::Context, which: Mode, width: f32) {
         let running = matches!(self.phase, Phase::Running);
+        let has_book = !Self::book_list(&self.pwbook_text).is_empty();
         let password_ok = match which {
             Mode::Pack => true,
-            Mode::Unpack => !self.key_needs_password || !self.unpack_pw.is_empty(),
+            Mode::Unpack => !self.key_needs_password || (!self.unpack_pw.is_empty() || has_book),
         };
         let ready = match which {
             Mode::Pack => !self.srcs.is_empty(),
@@ -1826,7 +1837,7 @@ impl App {
                 self.engine.is_some()
                     && (unlocked || self.key.is_some())
                     && (unlocked || password_ok)
-                    && (!plain_needs_password || !self.unpack_pw.is_empty())
+                    && (!plain_needs_password || (!self.unpack_pw.is_empty() || has_book))
             }
         };
         let enabled = ready && !running;

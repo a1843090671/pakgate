@@ -50,8 +50,8 @@ if ($LASTEXITCODE -ne 0) { throw "编译失败，已中止" }
 # ---- 5. 组装成品目录 ----
 $stage = Join-Path $OutRoot "pakgate-$ver"
 New-Item -ItemType Directory -Force -Path $stage -ErrorAction Stop | Out-Null
-Copy-Item (Join-Path $root "target\release\pakgate.exe") $stage -Force -ErrorAction Stop
-Copy-Item (Join-Path $root "target\release\pakgate-opener.exe") $stage -Force -ErrorAction Stop
+Copy-Item (Join-Path "G:\RUST\target\pakgate\release" "pakgate.exe") $stage -Force -ErrorAction Stop
+Copy-Item (Join-Path "G:\RUST\target\pakgate\release" "pakgate-opener.exe") $stage -Force -ErrorAction Stop
 Copy-Item (Join-Path $root "README.md") $stage -Force -ErrorAction Stop
 Copy-Item (Join-Path $root "LICENSE") $stage -Force -ErrorAction Stop
 Write-Host "成品    $stage"

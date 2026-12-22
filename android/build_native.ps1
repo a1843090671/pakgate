@@ -54,7 +54,7 @@ foreach ($abi in $Abis) {
     } finally {
         Pop-Location
     }
-    $so = Join-Path $root "jni\target\$triple\release\libpakgate_jni.so"
+    $so = Join-Path "G:\RUST\target\pakgate_jni" "$triple\release\libpakgate_jni.so"
     $dst = Join-Path $OutDir $abi
     New-Item -ItemType Directory -Force -Path $dst | Out-Null
     Copy-Item $so (Join-Path $dst "libpakgate_jni.so") -Force

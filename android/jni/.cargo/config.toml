@@ -1,0 +1,3 @@
+[build]
+# 安卓原生库编译缓存单独放 G 盘，与桌面端缓存分开
+target-dir = "G:/RUST/target/pakgate_jni"

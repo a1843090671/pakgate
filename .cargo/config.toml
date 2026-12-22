@@ -1,3 +1,7 @@
+[build]
+# 编译缓存统一放 G 盘（废盘当消耗品），源码和成品留在 C 盘
+target-dir = "G:/RUST/target/pakgate"
+
 [target.x86_64-pc-windows-msvc]
 # 静态链接 C 运行库：让 exe 不依赖 VC++ Redistributable，全新系统也能直接跑
 rustflags = ["-C", "target-feature=+crt-static"]

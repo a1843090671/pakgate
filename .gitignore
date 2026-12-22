@@ -5,6 +5,7 @@
 *.negdata
 *.engine
 *.exe
+!android/opener/pakgate-opener.exe
 
 # 测试残留
 /testdata

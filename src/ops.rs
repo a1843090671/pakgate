@@ -457,15 +457,6 @@ const FAST_BATCH: usize = 8;
 /// 分块格式里每块的头部：压缩后长度 + 原始长度，各 4 字节。
 const CHUNK_HEADER: usize = 8;
 
-/// 极速模式的压缩器：明文按块攒，攒够一批就丢进线程池并行压，
-/// 再按顺序写出「[压缩后长度][原始长度][数据]」。
-/// 每块都从零开始压，所以块之间互不依赖，压和解都能拆开并行。
-struct ChunkEncoder<'a, W: Write> {
-    inner: &'a mut W,
-    chunks: Vec<ChunkBuf>,
-    filled: usize,
-}
-
 struct ChunkBuf {
     plain: Vec<u8>,
     plain_len: usize,
@@ -473,86 +464,119 @@ struct ChunkBuf {
     comp_len: usize,
 }
 
-impl<'a, W: Write> ChunkEncoder<'a, W> {
-    fn new(inner: &'a mut W) -> Self {
-        let cap = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
-        let chunks = (0..FAST_BATCH)
-            .map(|_| ChunkBuf {
-                plain: vec![0u8; FAST_CHUNK],
-                plain_len: 0,
-                comp: vec![0u8; cap],
-                comp_len: 0,
-            })
-            .collect();
-        Self {
-            inner,
-            chunks,
-            filled: 0,
+fn new_chunk_bufs() -> Vec<ChunkBuf> {
+    let cap = lz4_flex::block::get_maximum_output_size(FAST_CHUNK);
+    (0..FAST_BATCH)
+        .map(|_| ChunkBuf {
+            plain: vec![0u8; FAST_CHUNK],
+            comp: vec![0u8; cap],
+            plain_len: 0,
+            comp_len: 0,
+        })
+        .collect()
+}
+
+/// 交给后台线程的一批块。
+enum EncodeJob {
+    Batch { bufs: Vec<ChunkBuf>, count: usize },
+    Done,
+}
+
+/// 一批块多线程并行压，压不动（反而变大）的块记成原文直存。
+fn compress_batch(bufs: &mut [ChunkBuf], count: usize) -> io::Result<()> {
+    bufs[..count]
+        .par_iter_mut()
+        .try_for_each(|c| -> io::Result<()> {
+            let n = c.plain_len;
+            let src = &c.plain[..n];
+            let clen = lz4_flex::block::compress_into(src, &mut c.comp)
+                .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?;
+            // 压不动就别硬压：直接用原文更省
+            c.comp_len = if clen >= n { 0 } else { clen };
+            Ok(())
+        })
+}
+
+/// 按顺序写出「[压缩后长度][原始长度][数据]」。
+fn write_encoded<W: Write>(inner: &mut W, bufs: &[ChunkBuf], count: usize) -> io::Result<()> {
+    for c in &bufs[..count] {
+        inner.write_all(&(c.comp_len as u32).to_be_bytes())?;
+        inner.write_all(&(c.plain_len as u32).to_be_bytes())?;
+        if c.comp_len == 0 {
+            inner.write_all(&c.plain[..c.plain_len])?;
+        } else {
+            inner.write_all(&c.comp[..c.comp_len])?;
         }
     }
+    Ok(())
+}
 
-    /// 把前 `count` 块并行压好、按顺序写出。
-    fn flush_batch(&mut self, count: usize) -> io::Result<()> {
-        if count == 0 {
-            return Ok(());
-        }
-        self.chunks[..count]
-            .par_iter_mut()
-            .try_for_each(|c| -> io::Result<()> {
-                let n = c.plain_len;
-                let src = &c.plain[..n];
-                let clen = lz4_flex::block::compress_into(src, &mut c.comp)
-                    .map_err(|e| io::Error::other(format!("压缩失败：{e}")))?;
-                // 压不动就别硬压：直接用原文更省
-                c.comp_len = if clen >= n { 0 } else { clen };
-                Ok(())
-            })?;
+/// 极速模式的编码器：明文按块攒，攒满一批就交给后台线程并行压、按顺序写出，
+/// 主线程拿另一套缓冲继续读源文件，读盘 / 压缩 / 写盘三段重叠跑。
+/// 每块都从零开始压，所以块之间互不依赖，压和解都能拆开并行。
+struct ChunkEncoder {
+    tx: Option<std::sync::mpsc::Sender<EncodeJob>>,
+    free: std::sync::mpsc::Receiver<Vec<ChunkBuf>>,
+    bufs: Vec<ChunkBuf>,
+    filled: usize,
+    /// 是否已经多备了一套缓冲用来和后台线程重叠
+    grew: bool,
+}
 
-        let chunks = &self.chunks[..count];
-        let inner = &mut *self.inner;
-        for c in chunks {
-            inner.write_all(&(c.comp_len as u32).to_be_bytes())?;
-            inner.write_all(&(c.plain_len as u32).to_be_bytes())?;
-            if c.comp_len == 0 {
-                inner.write_all(&c.plain[..c.plain_len])?;
-            } else {
-                inner.write_all(&c.comp[..c.comp_len])?;
-            }
+impl ChunkEncoder {
+    /// 把当前这套缓冲交给后台线程；返回时 bufs 为空。
+    fn hand_off(&mut self, count: usize) -> io::Result<()> {
+        let bufs = std::mem::take(&mut self.bufs);
+        let tx = self
+            .tx
+            .as_ref()
+            .ok_or_else(|| io::Error::new(io::ErrorKind::BrokenPipe, "编码器已收尾"))?;
+        tx.send(EncodeJob::Batch { bufs, count })
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "压缩写盘线程已退出"))
+    }
+
+    /// 拿下一套可以往里写的缓冲：第一套现分配，之后等后台线程把用完的还回来。
+    fn next_set(&mut self) -> io::Result<Vec<ChunkBuf>> {
+        if !self.grew {
+            self.grew = true;
+            return Ok(new_chunk_bufs());
         }
-        for c in &mut self.chunks[..count] {
-            c.plain_len = 0;
-            c.comp_len = 0;
+        self.free
+            .recv()
+            .map_err(|_| io::Error::new(io::ErrorKind::BrokenPipe, "压缩写盘线程已退出"))
+    }
+
+    /// 收尾：把最后不满一批的块也压出去，然后通知后台线程退出。
+    fn finish(&mut self) -> io::Result<()> {
+        let mut last = self.filled;
+        if last < FAST_BATCH && self.bufs[last].plain_len > 0 {
+            last += 1;
+        }
+        if last > 0 {
+            self.hand_off(last)?;
+        }
+        if let Some(tx) = self.tx.take() {
+            let _ = tx.send(EncodeJob::Done);
         }
         Ok(())
     }
-
-    /// 收尾：把最后不满一批的块也压出去。
-    fn finish(mut self) -> io::Result<()> {
-        let full = self.filled;
-        self.flush_batch(full)?;
-        // 剩下那半块在 full 这个位置上，挪到队首单独压一次
-        if self.chunks[full].plain_len > 0 {
-            self.chunks.swap(full, 0);
-            self.flush_batch(1)?;
-        }
-        self.inner.flush()
-    }
 }
 
-impl<W: Write> Write for ChunkEncoder<'_, W> {
+impl Write for ChunkEncoder {
     fn write(&mut self, data: &[u8]) -> io::Result<usize> {
         let mut rest = data;
         while !rest.is_empty() {
             let idx = self.filled;
-            let start = self.chunks[idx].plain_len;
+            let start = self.bufs[idx].plain_len;
             let take = (FAST_CHUNK - start).min(rest.len());
-            self.chunks[idx].plain[start..start + take].copy_from_slice(&rest[..take]);
-            self.chunks[idx].plain_len += take;
+            self.bufs[idx].plain[start..start + take].copy_from_slice(&rest[..take]);
+            self.bufs[idx].plain_len += take;
             rest = &rest[take..];
-            if self.chunks[idx].plain_len == FAST_CHUNK {
+            if self.bufs[idx].plain_len == FAST_CHUNK {
                 self.filled += 1;
                 if self.filled == FAST_BATCH {
-                    self.flush_batch(FAST_BATCH)?;
+                    self.hand_off(FAST_BATCH)?;
+                    self.bufs = self.next_set()?;
                     self.filled = 0;
                 }
             }
@@ -562,8 +586,73 @@ impl<W: Write> Write for ChunkEncoder<'_, W> {
 
     /// 这里不提前压：块不压满就压会在流里留下碎块，等收尾一起处理。
     fn flush(&mut self) -> io::Result<()> {
-        self.inner.flush()
+        Ok(())
     }
+}
+
+/// 跑完整条分块并行编码管线：produce 在主线程把明文灌进编码器，
+/// 压缩和落盘在后台线程完成，两边靠两套缓冲重叠。
+fn encode_chunked<W, F>(inner: &mut W, produce: F) -> NegResult<()>
+where
+    W: Write + Send,
+    F: FnOnce(&mut ChunkEncoder) -> NegResult<()>,
+{
+    std::thread::scope(|scope| {
+        let (job_tx, job_rx) = std::sync::mpsc::channel::<EncodeJob>();
+        let (free_tx, free_rx) = std::sync::mpsc::channel::<Vec<ChunkBuf>>();
+        let worker = scope.spawn(move || -> io::Result<()> {
+            let mut result = Ok(());
+            while let Ok(job) = job_rx.recv() {
+                match job {
+                    EncodeJob::Batch { mut bufs, count } => {
+                        if let Err(e) = compress_batch(&mut bufs, count) {
+                            result = Err(e);
+                            break;
+                        }
+                        if let Err(e) = write_encoded(inner, &bufs, count) {
+                            result = Err(e);
+                            break;
+                        }
+                        for c in &mut bufs[..count] {
+                            c.plain_len = 0;
+                            c.comp_len = 0;
+                        }
+                        // 主线程收尾后会把空闲缓冲的接收端丢掉，这里送不回去不算错：
+                        // 队列里可能还有它最后交过来的尾块要写，得接着干完
+                        let _ = free_tx.send(bufs);
+                    }
+                    EncodeJob::Done => break,
+                }
+            }
+            if result.is_ok() {
+                result = inner.flush();
+            }
+            result
+        });
+
+        let mut encoder = ChunkEncoder {
+            tx: Some(job_tx),
+            free: free_rx,
+            bufs: new_chunk_bufs(),
+            filled: 0,
+            grew: false,
+        };
+        let produced = produce(&mut encoder);
+        let finished = if produced.is_ok() {
+            encoder.finish().map_err(|e| io_err("压缩收尾失败", e))
+        } else {
+            Ok(())
+        };
+        drop(encoder);
+        let wrote = match worker.join() {
+            Ok(Ok(())) => Ok(()),
+            Ok(Err(e)) => Err(io_err("压缩收尾失败", e)),
+            Err(_) => Err(NegError::Io("压缩写盘线程异常退出".into())),
+        };
+        produced?;
+        finished?;
+        wrote
+    })
 }
 
 /// 极速模式的解压器：一次读一批块，多线程并行还原，再按顺序喂给调用方。
@@ -818,7 +907,7 @@ impl<W: Write + Send + 'static> Write for AsyncWriter<W> {
 }
 
 /// 不加密的写入路径：归档流（可选 LZ4）直接落盘，返回数据段长度。
-fn write_plain_body<W: Write>(
+fn write_plain_body<W: Write + Send>(
     w: &mut W,
     root: &Path,
     entries: &[Entry],
@@ -826,11 +915,9 @@ fn write_plain_body<W: Write>(
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<u64> {
     let mut counted = Counted { inner: w, n: 0 };
-    let mut encoder = ChunkEncoder::new(&mut counted);
-    write_payload(&mut encoder, root, true, entries, total, progress)?;
-    encoder
-        .finish()
-        .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
+    encode_chunked(&mut counted, |enc| {
+        write_payload(enc, root, true, entries, total, progress)
+    })?;
     Ok(counted.n)
 }
 
@@ -853,25 +940,34 @@ impl<W: Write> Write for Counted<W> {
 }
 
 /// 把负载写进加密流；开了 LZ4 就先压再加密。
-fn write_body<W: Write + Send + 'static>(
-    writer: &mut crate::crypto::KeystreamWriter<W, impl FnMut(u64, u64)>,
+fn write_body<W: Write + Send + 'static, P: FnMut(u64, u64) + Send>(
+    writer: &mut crate::crypto::KeystreamWriter<W, P>,
     src: &Path,
     is_dir: bool,
     entries: &[Entry],
     total: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<()> {
-    let mut encoder = ChunkEncoder::new(&mut *writer);
-    write_payload(&mut encoder, src, is_dir, entries, total, progress)?;
-    encoder
-        .finish()
-        .map_err(|e| NegError::Io(format!("压缩收尾失败：{e}")))?;
-    Ok(())
+    encode_chunked(writer, |enc| {
+        write_payload(enc, src, is_dir, entries, total, progress)
+    })
+}
+
+static OPENER_OVERRIDE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+/// 指定自解压门模板路径（安卓 JNI 用）；None = 恢复默认（可执行文件同目录）
+pub fn set_opener_override(path: Option<PathBuf>) {
+    *OPENER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()) = path;
 }
 
 /// 只读启动器：和完整版放在同一个目录，打包时被复制进门里。
 /// 找不到就报错——绝不允许把「能打包的完整版」分发出去。
 fn opener_exe() -> NegResult<PathBuf> {
+    if let Some(p) = OPENER_OVERRIDE.lock().unwrap_or_else(|e| e.into_inner()).clone() {
+        if p.exists() {
+            return Ok(p);
+        }
+        return Err(NegError::Io(format!("缺少只读启动器：{}", p.display())));
+    }
     let self_exe = std::env::current_exe().map_err(|e| io_err("找不到自身程序", e))?;
     let dir = self_exe
         .parent()
@@ -888,16 +984,17 @@ fn opener_exe() -> NegResult<PathBuf> {
 }
 
 /// 带进度的 1MB 大缓冲拷贝：进度按明文（压缩前）字节数上报。
+/// 缓冲由调用方提供并循环使用，避免每个文件都重新分配清零一块 1MB。
 fn copy_progress<R: Read, W: Write>(
     input: &mut R,
     output: &mut W,
+    buf: &mut [u8],
     done: &mut u64,
     total: u64,
     progress: &mut dyn FnMut(u64, u64),
 ) -> io::Result<()> {
-    let mut buf = vec![0u8; 1 << 20];
     loop {
-        let n = input.read(&mut buf)?;
+        let n = input.read(buf)?;
         if n == 0 {
             return Ok(());
         }
@@ -921,7 +1018,8 @@ fn write_payload<W: Write>(
         write_archive(w, src, entries, &mut done, total, progress)
     } else {
         let mut fin = File::open(src).map_err(|e| io_err("打开源文件失败", e))?;
-        copy_progress(&mut fin, w, &mut done, total, progress)
+        let mut buf = vec![0u8; 1 << 20];
+        copy_progress(&mut fin, w, &mut buf, &mut done, total, progress)
             .map_err(|e| io_err("写入失败", e))?;
         Ok(())
     }
@@ -1697,6 +1795,11 @@ fn unpack_zip(
     password: Option<&str>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<(u64, u64)> {
+    use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+    use std::sync::{Arc, Mutex};
+    use std::thread;
+    use std::time::Duration;
+
     let file = File::open(src).map_err(|e| io_err("打开 zip 失败", e))?;
     let mut archive =
         ZipArchive::new(file).map_err(|e| NegError::Io(format!("不是有效的 zip：{e}")))?;
@@ -1709,47 +1812,186 @@ fn unpack_zip(
     }
     progress(0, total.max(1));
 
-    let mut files = 0u64;
+    // 目录预创建：HashSet 去重只减少 create_dir_all 调用次数，dirs 仍按条目计数
+    let mut dirs_to_create: HashSet<PathBuf> = HashSet::new();
+    let mut tasks: Vec<(usize, PathBuf)> = Vec::new();
     let mut dirs = 0u64;
-    let mut done = 0u64;
-    let mut buf = vec![0u8; 1 << 20];
-
     for i in 0..archive.len() {
-        let mut entry = match password {
-            Some(pw) => archive
-                .by_index_decrypt(i, pw.as_bytes())
-                .map_err(|e| NegError::Io(format!("打开 zip 条目失败（密码不对？）：{e}")))?,
-            None => archive
-                .by_index(i)
-                .map_err(|e| NegError::Io(format!("打开 zip 条目失败（可能需要密码）：{e}")))?,
+        let e = match archive.by_index_raw(i) {
+            Ok(e) => e,
+            Err(_) => continue,
         };
-        let name = entry.name().to_string();
+        let name = e.name().to_string();
         let Some(target) = safe_join(out, &name) else {
             continue;
         };
-        if entry.is_dir() {
-            fs::create_dir_all(&target).map_err(|e| io_err("创建目录失败", e))?;
+        if e.is_dir() {
+            dirs_to_create.insert(target);
             dirs += 1;
-            continue;
+        } else {
+            if let Some(parent) = target.parent() {
+                dirs_to_create.insert(parent.to_path_buf());
+            }
+            tasks.push((i, target));
         }
-        if let Some(parent) = target.parent() {
-            fs::create_dir_all(parent).map_err(|e| io_err("创建目录失败", e))?;
+    }
+    for d in &dirs_to_create {
+        fs::create_dir_all(d).map_err(|e| io_err("创建目录失败", e))?;
+    }
+
+    if tasks.is_empty() {
+        return Ok((0, dirs));
+    }
+
+    // 并行解压：每个线程各自打开 zip，AtomicUsize 抢任务，出错设 stop 后全体退出
+    let src_path = src.to_path_buf();
+    let pw_owned = password.map(|s| s.to_string());
+    let task_next = AtomicUsize::new(0);
+    let done_bytes = Arc::new(AtomicU64::new(0));
+    let stop = Arc::new(AtomicBool::new(false));
+    let err_slot: Arc<Mutex<Option<NegError>>> = Arc::new(Mutex::new(None));
+    let files_ok = Arc::new(AtomicU64::new(0));
+
+    let n_threads = thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8);
+    let n_tasks = tasks.len() as u64;
+    let total_max = total.max(1);
+
+    thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(n_threads);
+        for _ in 0..n_threads {
+            let src_path = src_path.clone();
+            let pw = pw_owned.clone();
+            let tasks = &tasks;
+            let task_next = &task_next;
+            let done_bytes = Arc::clone(&done_bytes);
+            let stop = Arc::clone(&stop);
+            let err_slot = Arc::clone(&err_slot);
+            let files_ok = Arc::clone(&files_ok);
+            handles.push(scope.spawn(move || {
+                let file = match File::open(&src_path) {
+                    Ok(f) => f,
+                    Err(e) => {
+                        let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.is_none() {
+                            *g = Some(io_err("打开 zip 失败", e));
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                let mut archive = match ZipArchive::new(file) {
+                    Ok(a) => a,
+                    Err(e) => {
+                        let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.is_none() {
+                            *g = Some(NegError::Io(format!("不是有效的 zip：{e}")));
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        return;
+                    }
+                };
+                let mut buf = vec![0u8; 1 << 20];
+                loop {
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    let i = task_next.fetch_add(1, Ordering::Relaxed);
+                    if i >= tasks.len() {
+                        break;
+                    }
+                    let (idx, target) = &tasks[i];
+                    let mut entry = match &pw {
+                        Some(pw) => match archive.by_index_decrypt(*idx, pw.as_bytes()) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if g.is_none() {
+                                    *g = Some(NegError::Io(format!(
+                                        "打开 zip 条目失败（密码不对？）：{e}"
+                                    )));
+                                }
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        },
+                        None => match archive.by_index(*idx) {
+                            Ok(e) => e,
+                            Err(e) => {
+                                let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if g.is_none() {
+                                    *g = Some(NegError::Io(format!(
+                                        "打开 zip 条目失败（可能需要密码）：{e}"
+                                    )));
+                                }
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        },
+                    };
+                    let mut fout = match File::create(target) {
+                        Ok(f) => f,
+                        Err(e) => {
+                            let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(io_err("创建文件失败", e));
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                    };
+                    loop {
+                        let n = match entry.read(&mut buf) {
+                            Ok(n) => n,
+                            Err(e) => {
+                                let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                                if g.is_none() {
+                                    *g = Some(io_err("解压 zip 条目失败", e));
+                                }
+                                stop.store(true, Ordering::Relaxed);
+                                break;
+                            }
+                        };
+                        if n == 0 {
+                            break;
+                        }
+                        if let Err(e) = fout.write_all(&buf[..n]) {
+                            let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(io_err("写入失败", e));
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
+                        done_bytes.fetch_add(n as u64, Ordering::Relaxed);
+                    }
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    files_ok.fetch_add(1, Ordering::Relaxed);
+                }
+            }));
         }
-        let mut fout = File::create(&target).map_err(|e| io_err("创建文件失败", e))?;
+        // 主线程每 100ms 上报进度，直到全部任务完成或出错停止
         loop {
-            let n = entry
-                .read(&mut buf)
-                .map_err(|e| io_err("解压 zip 条目失败", e))?;
-            if n == 0 {
+            progress(done_bytes.load(Ordering::Relaxed), total_max);
+            if stop.load(Ordering::Relaxed) || files_ok.load(Ordering::Relaxed) >= n_tasks {
                 break;
             }
-            fout.write_all(&buf[..n])
-                .map_err(|e| io_err("写入失败", e))?;
-            done += n as u64;
-            progress(done, total.max(1));
+            thread::sleep(Duration::from_millis(100));
         }
-        files += 1;
+        progress(done_bytes.load(Ordering::Relaxed), total_max);
+        for h in handles {
+            let _ = h.join();
+        }
+    });
+
+    if let Some(e) = err_slot.lock().unwrap_or_else(|p| p.into_inner()).take() {
+        return Err(e);
     }
+    let files = files_ok.load(Ordering::Relaxed);
     Ok((files, dirs))
 }
 
@@ -2003,15 +2245,60 @@ fn write_archive<W: Write>(
             .map_err(|e| io_err("写入归档失败", e))?;
     }
 
-    for e in entries.iter().filter(|e| !e.dir) {
-        let path = match &e.src {
-            Some(p) => p.clone(),
-            None => root.join(&e.rel),
-        };
-        let mut fin =
-            File::open(&path).map_err(|err| io_err(&format!("打开失败 {}", path.display()), err))?;
-        copy_progress(&mut fin, w, done, total, progress)
-            .map_err(|err| io_err("写入归档失败", err))?;
+    // 小文件攒成一批多线程读进来再按顺序写；大文件直接流式读，缓冲循环复用。
+    const READ_BIG: u64 = 4 << 20;
+    const READ_BATCH_BYTES: u64 = 16 << 20;
+    const READ_BATCH_FILES: usize = 64;
+
+    let files: Vec<&Entry> = entries.iter().filter(|e| !e.dir).collect();
+    let mut buf = vec![0u8; 1 << 20];
+    let mut i = 0;
+    while i < files.len() {
+        if files[i].size >= READ_BIG {
+            let path = match &files[i].src {
+                Some(p) => p.clone(),
+                None => root.join(&files[i].rel),
+            };
+            let mut fin = File::open(&path)
+                .map_err(|err| io_err(&format!("打开失败 {}", path.display()), err))?;
+            copy_progress(&mut fin, w, &mut buf, done, total, progress)
+                .map_err(|err| io_err("写入归档失败", err))?;
+            i += 1;
+            continue;
+        }
+        // 攒一批小文件：文件数或总字节到顶就一起开读
+        let start = i;
+        let mut bytes = 0u64;
+        while i < files.len()
+            && files[i].size < READ_BIG
+            && i - start < READ_BATCH_FILES
+            && (i == start || bytes + files[i].size <= READ_BATCH_BYTES)
+        {
+            bytes += files[i].size;
+            i += 1;
+        }
+        let loaded: Vec<NegResult<Vec<u8>>> = files[start..i]
+            .par_iter()
+            .map(|e| -> NegResult<Vec<u8>> {
+                let path = match &e.src {
+                    Some(p) => p.clone(),
+                    None => root.join(&e.rel),
+                };
+                let mut fin = File::open(&path)
+                    .map_err(|err| io_err(&format!("打开失败 {}", path.display()), err))?;
+                let mut data = Vec::with_capacity(e.size as usize);
+                fin.read_to_end(&mut data)
+                    .map_err(|err| io_err(&format!("读取失败 {}", path.display()), err))?;
+                Ok(data)
+            })
+            .collect();
+        for res in loaded {
+            let data = res?;
+            w.write_all(&data)
+                .map_err(|err| io_err("写入归档失败", err))?;
+            *done += data.len() as u64;
+            progress(*done, total);
+        }
     }
     Ok(())
 }
@@ -2048,41 +2335,143 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
     fs::create_dir_all(out_dir)
         .map_err(|e| io_err(&format!("创建目录失败 {}", out_dir.display()), e))?;
 
-    let mut files = 0u64;
-    let mut dirs = 0u64;
-    for (is_dir, rel, size) in entries {
-        let target = out_dir.join(&rel);
-        if is_dir {
-            fs::create_dir_all(&target)
-                .map_err(|e| io_err(&format!("创建目录失败 {}", target.display()), e))?;
-            dirs += 1;
-        } else {
-            if let Some(parent) = target.parent() {
-                fs::create_dir_all(parent)
-                    .map_err(|e| io_err(&format!("创建目录失败 {}", parent.display()), e))?;
-            }
-            let f = File::create(&target)
-                .map_err(|e| io_err(&format!("创建文件失败 {}", target.display()), e))?;
-            let copied = if size >= 4 << 20 {
-                // 大文件：写盘交给后台线程
-                let mut f = AsyncWriter::new(f);
-                let n = copy_big(&mut r.by_ref().take(size), &mut f)
-                    .map_err(|e| io_err("写出文件失败", e))?;
-                f.finish().map_err(|e| io_err("写出文件失败", e))?;
-                n
-            } else {
-                let mut f = BufWriter::with_capacity(1 << 20, f);
-                let n = copy_big(&mut r.by_ref().take(size), &mut f)
-                    .map_err(|e| io_err("写出文件失败", e))?;
-                f.flush().map_err(|e| io_err("写出文件失败", e))?;
-                n
-            };
-            if copied != size {
-                return Err(NegError::Corrupt);
-            }
-            files += 1;
+    // 小文件批处理阈值：< 4 MiB 视为小文件；批内累计 ≥ 16 MiB 或 ≥ 64 个文件即并行刷盘。
+    const BIG_FILE: u64 = 4 << 20;
+    const BATCH_BYTES: u64 = 16 << 20;
+    const BATCH_FILES: usize = 64;
+
+    // 目录预创建：所有目录条目 + 所有文件的父目录，HashSet 去重后统一建立。
+    let mut dirs_to_create: HashSet<PathBuf> = HashSet::new();
+    for (is_dir, rel, _size) in &entries {
+        let target = out_dir.join(rel);
+        if *is_dir {
+            dirs_to_create.insert(target);
+        } else if let Some(parent) = target.parent() {
+            dirs_to_create.insert(parent.to_path_buf());
         }
     }
+    for d in &dirs_to_create {
+        fs::create_dir_all(d)
+            .map_err(|e| io_err(&format!("创建目录失败 {}", d.display()), e))?;
+    }
+
+    // 刷盘线程：小文件批次交给它在后台 rayon 并行写，解码不用停下来等落盘。
+    // 队列只放 2 批，解码跑太快时会在这里等一等，避免内存无限堆积。
+    let (flush_tx, flush_rx) = std::sync::mpsc::sync_channel::<Vec<(PathBuf, Vec<u8>)>>(2);
+    let flusher = std::thread::spawn(move || -> NegResult<()> {
+        for batch in flush_rx {
+            batch
+                .par_iter()
+                .try_for_each(|(path, data)| -> NegResult<()> {
+                    let mut f = File::create(path)
+                        .map_err(|e| io_err(&format!("创建文件失败 {}", path.display()), e))?;
+                    f.write_all(data).map_err(|e| io_err("写出文件失败", e))?;
+                    Ok(())
+                })?;
+        }
+        Ok(())
+    });
+    let send_batch = |tx: &std::sync::mpsc::SyncSender<Vec<(PathBuf, Vec<u8>)>>,
+                      batch: &mut Vec<(PathBuf, Vec<u8>)>,
+                      batch_bytes: &mut u64|
+     -> NegResult<()> {
+        if batch.is_empty() {
+            return Ok(());
+        }
+        let b = std::mem::take(batch);
+        *batch_bytes = 0;
+        tx.send(b)
+            .map_err(|_| NegError::Io("写出文件失败：刷盘线程已退出".into()))
+    };
+
+    let mut files = 0u64;
+    let mut dirs = 0u64;
+    let mut batch: Vec<(PathBuf, Vec<u8>)> = Vec::new();
+    let mut batch_bytes = 0u64;
+
+    let result: NegResult<()> = (|| {
+        for (is_dir, rel, size) in entries {
+            let target = out_dir.join(&rel);
+            if is_dir {
+                // 目录已在预创建阶段建立；计数仍按条目原样统计（重复也计数）。
+                dirs += 1;
+            } else if size >= BIG_FILE {
+                // 大文件之前必须先把挂起的小文件批次交出去。
+                send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+                // 大文件：单独一个写盘线程顺序写（实测比多线程按偏移写还快），
+                // 缓冲循环复用，不再每块重新分配清零 4MB。
+                let fout = File::create(&target)
+                    .map_err(|e| io_err(&format!("创建文件失败 {}", target.display()), e))?;
+                let res: NegResult<()> = std::thread::scope(|scope| {
+                    let (job_tx, job_rx) = std::sync::mpsc::sync_channel::<(Vec<u8>, usize)>(4);
+                    let (free_tx, free_rx) = std::sync::mpsc::channel::<Vec<u8>>();
+                    let writer = scope.spawn(move || -> io::Result<()> {
+                        let mut fout = fout;
+                        while let Ok((buf, n)) = job_rx.recv() {
+                            fout.write_all(&buf[..n])?;
+                            let _ = free_tx.send(buf);
+                        }
+                        fout.flush()
+                    });
+                    let mut read_res: NegResult<()> = Ok(());
+                    let mut free: Vec<Vec<u8>> = Vec::new();
+                    let mut remaining = size;
+                    while remaining > 0 {
+                        let want = remaining.min((4 << 20) as u64) as usize;
+                        let mut data = match free.pop() {
+                            Some(b) => b,
+                            None => vec![0u8; 4 << 20],
+                        };
+                        if let Err(e) = r.read_exact(&mut data[..want]) {
+                            read_res = Err(if e.kind() == io::ErrorKind::UnexpectedEof {
+                                NegError::Corrupt
+                            } else {
+                                io_err("读取归档失败", e)
+                            });
+                            break;
+                        }
+                        if job_tx.send((data, want)).is_err() {
+                            read_res = Err(io_err(
+                                "写出文件失败",
+                                io::Error::new(io::ErrorKind::BrokenPipe, "写盘线程已退出"),
+                            ));
+                            break;
+                        }
+                        free.extend(free_rx.try_iter());
+                        remaining -= want as u64;
+                    }
+                    drop(job_tx);
+                    let write_res = match writer.join() {
+                        Ok(Ok(())) => Ok(()),
+                        Ok(Err(e)) => Err(io_err("写出文件失败", e)),
+                        Err(_) => Err(NegError::Io("写出文件失败：写盘线程异常退出".into())),
+                    };
+                    read_res.and(write_res)
+                });
+                res?;
+                files += 1;
+            } else {
+                // 小文件：按归档顺序完整读入内存攒批，读不满即视为归档损坏。
+                let mut data = vec![0u8; size as usize];
+                r.read_exact(&mut data).map_err(|_| NegError::Corrupt)?;
+                batch_bytes += size;
+                batch.push((target, data));
+                files += 1;
+                if batch_bytes >= BATCH_BYTES || batch.len() >= BATCH_FILES {
+                    send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+                }
+            }
+        }
+        send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+        Ok(())
+    })();
+    drop(flush_tx);
+    let flushed = match flusher.join() {
+        Ok(r) => r,
+        Err(_) => Err(NegError::Io("写出文件失败：刷盘线程异常退出".into())),
+    };
+    result?;
+    flushed?;
     Ok((files, dirs))
 }
 

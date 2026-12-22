@@ -67,7 +67,7 @@
 
 嫌浏览器里选文件麻烦，可以装个约 2.5 MB 的 App（内置 Rust 原生内核，解包 + 打包都有）：
 
-**下载：[pakgate-android-full-0.1.4.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.1.4.apk)**
+**下载：[pakgate-android-full-0.1.9.apk](https://a1843090671.github.io/pakgate/pakgate-android-full-0.1.9.apk)**
 
 - 界面和网页版完全一样，页面整个装进 App 里，**不联网、不申请任何权限**
 - 内置原生内核（[`android/jni/`](android/jni/) 交叉编译成 `libpakgate_jni.so`）：除了 pakgate 包，还能解 **zip / 7z / rar / tar / tar.gz / bz2 / xz / zst / lz4** 以及单文件 **gz / bz2 / xz / zst / lz4**，有密码的填上密码即可
@@ -243,7 +243,7 @@ game.negdata  全部数据
 cargo build --release
 ```
 
-产物：`target/release/pakgate.exe` 与 `target/release/pakgate-opener.exe`，两个都要保留。
+产物：`G:\RUST\target\pakgate\release\pakgate.exe` 与 `pakgate-opener.exe`（由 `.cargo/config.toml` 的 `target-dir` 指定，编译缓存放 G 盘），两个都要保留。
 
 ### 一键发版
 

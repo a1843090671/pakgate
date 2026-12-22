@@ -2,12 +2,12 @@
 // 编成 .so，给 WebView 壳通过 JNI 调用。界面仍然在 docs/index.html 里。
 
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use jni::objects::{JClass, JString};
-use jni::sys::jstring;
+use jni::sys::{jboolean, jstring};
 use jni::JNIEnv;
 use pakgate::error::{NegError, NegResult};
 use pakgate::ops;
@@ -283,6 +283,74 @@ pub fn inspect_impl(pkg: &str, _key: &str) -> String {
     )
 }
 
+/// 打包核心：sfx=false 输出「上锁数据 .engine + 钥匙 .neg」；
+/// sfx=true 输出单个自解压门（opener_path 指定模板），不加锁。返回给 Java 的 JSON。
+pub fn pack_impl(
+    src_root: &str,
+    engine_path: &str,
+    key_path: &str,
+    password: &str,
+    sfx: bool,
+    opener_path: &str,
+) -> String {
+    let t0 = Instant::now();
+    PROG_DONE.store(0, Ordering::Relaxed);
+    PROG_TOTAL.store(0, Ordering::Relaxed);
+
+    ops::set_opener_override(if sfx && !opener_path.is_empty() {
+        Some(PathBuf::from(opener_path))
+    } else {
+        None
+    });
+    let password_opt = if password.is_empty() { None } else { Some(password) };
+    let key_opt = if sfx { None } else { Some(Path::new(key_path)) };
+    let mut prog = |done: u64, total: u64| {
+        PROG_DONE.store(done, Ordering::Relaxed);
+        PROG_TOTAL.store(total, Ordering::Relaxed);
+    };
+    match ops::pack_sources(
+        &[PathBuf::from(src_root)],
+        Path::new(engine_path),
+        key_opt,
+        password_opt,
+        sfx,
+        &mut prog,
+    ) {
+        Ok(info) => {
+            let engine_name = Path::new(engine_path)
+                .file_name()
+                .map(|s| s.to_string_lossy().into_owned())
+                .unwrap_or_default();
+            let key_name = if sfx {
+                String::new()
+            } else {
+                Path::new(key_path)
+                    .file_name()
+                    .map(|s| s.to_string_lossy().into_owned())
+                    .unwrap_or_default()
+            };
+            let engine_size = fs::metadata(engine_path).map(|m| m.len()).unwrap_or(0);
+            let key_size = if sfx {
+                0
+            } else {
+                fs::metadata(key_path).map(|m| m.len()).unwrap_or(0)
+            };
+            let elapsed = t0.elapsed().as_millis() as u64;
+            format!(
+                "{{\"ok\":true,\"engineName\":{},\"keyName\":{},\"engineSize\":{},\"keySize\":{},\"files\":{},\"dirs\":{},\"elapsedMs\":{}}}",
+                jstr(&engine_name),
+                jstr(&key_name),
+                engine_size,
+                key_size,
+                info.files,
+                info.dirs,
+                elapsed
+            )
+        }
+        Err(e) => err_json(e.code(), &e.message()),
+    }
+}
+
 #[no_mangle]
 pub extern "system" fn Java_com_pakgate_app_MainActivity_nativeVersion<'a>(
     env: JNIEnv<'a>,
@@ -336,6 +404,28 @@ pub extern "system" fn Java_com_pakgate_app_MainActivity_nativeUnpack<'a>(
     let pw_s = js_str(&mut env, &password);
     let out_s = js_str(&mut env, &out_root);
     let json = unpack_impl(&pkg_s, &key_s, &pw_s, &out_s);
+    env.new_string(json)
+        .map(|s| s.into_raw())
+        .unwrap_or(std::ptr::null_mut())
+}
+
+#[no_mangle]
+pub extern "system" fn Java_com_pakgate_app_MainActivity_nativePack<'a>(
+    mut env: JNIEnv<'a>,
+    _class: JClass<'a>,
+    src_root: JString<'a>,
+    engine_path: JString<'a>,
+    key_path: JString<'a>,
+    password: JString<'a>,
+    sfx: jboolean,
+    opener_path: JString<'a>,
+) -> jstring {
+    let src_s = js_str(&mut env, &src_root);
+    let engine_s = js_str(&mut env, &engine_path);
+    let key_s = js_str(&mut env, &key_path);
+    let pw_s = js_str(&mut env, &password);
+    let opener_s = js_str(&mut env, &opener_path);
+    let json = pack_impl(&src_s, &engine_s, &key_s, &pw_s, sfx != 0, &opener_s);
     env.new_string(json)
         .map(|s| s.into_raw())
         .unwrap_or(std::ptr::null_mut())
@@ -651,6 +741,103 @@ mod tests {
         assert_eq!(jstr_field(&j, "name"), "photo");
         let out_file = PathBuf::from(jstr_field(&j, "out"));
         assert_eq!(fs::read(out_file).unwrap(), payload);
+    }
+
+    #[test]
+    fn pack_impl_roundtrip() {
+        let d = tmp("pack");
+        let src = sample_dir(&d);
+        let engine = d.join("photos.engine");
+        let key = d.join("photos.neg");
+        let out = tmp("pack_out");
+
+        let j = pack_impl(
+            src.to_str().unwrap(),
+            engine.to_str().unwrap(),
+            key.to_str().unwrap(),
+            "",
+            false,
+            "",
+        );
+        assert!(j.contains("\"ok\":true"), "{j}");
+        assert!(engine.exists(), "engine 文件不存在: {j}");
+        assert!(key.exists(), "key 文件不存在: {j}");
+
+        let j = unpack_impl(
+            engine.to_str().unwrap(),
+            key.to_str().unwrap(),
+            "",
+            out.to_str().unwrap(),
+        );
+        assert!(j.contains("\"ok\":true"), "{j}");
+        assert_eq!(jstr_field(&j, "name"), "photos");
+        assert_eq!(
+            find_file(&out.join("photos"), "a.txt").unwrap(),
+            b"alpha content alpha content"
+        );
+        assert_eq!(find_file(&out.join("photos"), "b.bin").unwrap().len(), 5000);
+
+        // 带密码：不带密码解不开（需要密码），带对密码能解开
+        let engine2 = d.join("pw.engine");
+        let key2 = d.join("pw.neg");
+        let j = pack_impl(
+            src.to_str().unwrap(),
+            engine2.to_str().unwrap(),
+            key2.to_str().unwrap(),
+            "pw123",
+            false,
+            "",
+        );
+        assert!(j.contains("\"ok\":true"), "{j}");
+
+        let out2 = tmp("pack_pw_out");
+        let j = unpack_impl(
+            engine2.to_str().unwrap(),
+            key2.to_str().unwrap(),
+            "",
+            out2.to_str().unwrap(),
+        );
+        assert!(j.contains("\"ok\":false"), "{j}");
+
+        let j = unpack_impl(
+            engine2.to_str().unwrap(),
+            key2.to_str().unwrap(),
+            "pw123",
+            out2.to_str().unwrap(),
+        );
+        assert!(j.contains("\"ok\":true"), "{j}");
+        assert_eq!(
+            find_file(&out2.join("pw"), "a.txt").unwrap(),
+            b"alpha content alpha content"
+        );
+        assert_eq!(find_file(&out2.join("pw"), "b.bin").unwrap().len(), 5000);
+
+        // 不加锁单文件门（自解压 exe）：模板存在时直接打门，双击即开
+        let tpl = d.join("pakgate-opener.exe");
+        fs::write(&tpl, b"MZ fake opener").unwrap();
+        let e2 = d.join("photos.exe");
+        let j = pack_impl(
+            src.to_str().unwrap(),
+            e2.to_str().unwrap(),
+            "",
+            "",
+            true,
+            tpl.to_str().unwrap(),
+        );
+        assert!(j.contains("\"ok\":true"), "{j}");
+        assert!(e2.exists(), "exe 门不存在: {j}");
+        assert!(jstr_field(&j, "keyName").is_empty(), "{j}");
+
+        let out3 = tmp("pack_sfx_out");
+        let j = unpack_impl(e2.to_str().unwrap(), "", "", out3.to_str().unwrap());
+        assert!(j.contains("\"ok\":true"), "{j}");
+        assert_eq!(jstr_field(&j, "name"), "photos");
+        assert_eq!(
+            find_file(&out3.join("photos"), "a.txt").unwrap(),
+            b"alpha content alpha content"
+        );
+        assert_eq!(find_file(&out3.join("photos"), "b.bin").unwrap().len(), 5000);
+        ops::set_opener_override(None);
     }
 
     #[test]

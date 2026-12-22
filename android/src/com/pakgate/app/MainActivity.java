@@ -87,6 +87,7 @@ public class MainActivity extends Activity {
     private static native String nativeProgress();
     private static native String nativeInspect(String pkgPath, String keyPath);
     private static native String nativeUnpack(String pkgPath, String keyPath, String password, String outRoot);
+    private static native String nativePack(String srcRoot, String enginePath, String keyPath, String password, boolean sfx, String openerPath);
 
     // 最近一次选中的文件：显示名 -> content:// 地址
     private final Object pickLock = new Object();
@@ -102,6 +103,8 @@ public class MainActivity extends Activity {
     private volatile long stageTotal = 0;
     private final AtomicLong pubDone = new AtomicLong();
     private final AtomicLong pubTotal = new AtomicLong();
+    // 打包选中的树（SAF）：打包时先拷进缓存再交给原生内核
+    private volatile Uri packTree = null;
 
     @Override
     protected void onCreate(Bundle state) {
@@ -187,6 +190,7 @@ public class MainActivity extends Activity {
         if (req == REQ_TREE) {
             if (res == RESULT_OK && data != null && data.getData() != null) {
                 final Uri tree = data.getData();
+                packTree = tree;
                 new Thread(() -> {
                     final String json = listTree(tree);
                     runOnUiThread(() -> {
@@ -727,6 +731,112 @@ public class MainActivity extends Activity {
         return done.toString();
     }
 
+    // 把 assets 里的自解压门模板拷到缓存（打包「不加锁」单文件门用）
+    private String ensureOpenerTemplate() {
+        File dir = new File(getCacheDir(), "opener");
+        File dst = new File(dir, "pakgate-opener.exe");
+        if (dst.exists() && dst.length() > 0) return dst.getAbsolutePath();
+        if (!dir.exists() && !dir.mkdirs()) return null;
+        try (InputStream in = getAssets().open("pakgate-opener.exe");
+             OutputStream out = new FileOutputStream(dst)) {
+            byte[] buf = new byte[1 << 20];
+            int n;
+            while ((n = in.read(buf)) > 0) {
+                out.write(buf, 0, n);
+            }
+            out.flush();
+        } catch (Exception e) {
+            dst.delete();
+            return null;
+        }
+        return dst.length() > 0 ? dst.getAbsolutePath() : null;
+    }
+
+    // 原生打包：缓存里选中的树 -> 加锁输出 .engine+.neg / 不加锁输出单文件自解压门 .exe -> 发布到「下载/pakgate」
+    private String doNativePack(String rootName, String password, boolean lock) throws Exception {
+        if (packTree == null) {
+            jobPhase = "idle";
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("请重新选择文件夹") + "}";
+        }
+        String src = stageTree(packTree, rootName);
+        if (src == null) {
+            jobPhase = "idle";
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("读不到选中的文件夹，重新选一下") + "}";
+        }
+        File outDir = new File(getCacheDir(), "packout");
+        deleteTree(outDir);
+        if (!outDir.mkdirs() && !outDir.isDirectory()) {
+            jobPhase = "idle";
+            deleteTree(new File(getCacheDir(), "inpack"));
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
+        }
+        String base = safeName(rootName);
+        File engine;
+        File key = null;
+        boolean sfx;
+        String opener = "";
+        if (lock) {
+            engine = new File(outDir, base + ".engine");
+            key = new File(outDir, base + ".neg");
+            sfx = false;
+        } else {
+            engine = new File(outDir, base + ".exe");
+            sfx = true;
+            opener = ensureOpenerTemplate();
+            if (opener == null) {
+                jobPhase = "idle";
+                deleteTree(new File(getCacheDir(), "inpack"));
+                deleteTree(outDir);
+                return "{\"ok\":false,\"error\":" + JSONObject.quote("缺少自解压模板") + "}";
+            }
+        }
+        jobPhase = "pack";
+        String raw = MainActivity.nativePack(src, engine.getAbsolutePath(),
+                lock ? key.getAbsolutePath() : "", password == null ? "" : password,
+                sfx, opener);
+        JSONObject res = new JSONObject(raw);
+        if (!res.optBoolean("ok", false)) {
+            jobPhase = "idle";
+            deleteTree(new File(getCacheDir(), "inpack"));
+            deleteTree(outDir);
+            return raw;
+        }
+        pubDone.set(0);
+        pubTotal.set(lock ? engine.length() + key.length() : engine.length());
+        jobPhase = "publish";
+        String u1 = publishFile(engine, base + (lock ? ".engine" : ".exe"),
+                Environment.DIRECTORY_DOWNLOADS + "/pakgate", pubDone);
+        boolean pubOk = !u1.isEmpty();
+        if (lock) {
+            String u2 = publishFile(key, base + ".neg",
+                    Environment.DIRECTORY_DOWNLOADS + "/pakgate", pubDone);
+            pubOk = pubOk && !u2.isEmpty();
+        }
+        if (!pubOk) {
+            jobPhase = "idle";
+            deleteTree(new File(getCacheDir(), "inpack"));
+            deleteTree(outDir);
+            return "{\"ok\":false,\"error\":" + JSONObject.quote("打包成功，但写入「下载/pakgate」失败（存储空间不够？）") + "}";
+        }
+        long engineSize = engine.length();
+        long keySize = lock ? key.length() : 0;
+        deleteTree(new File(getCacheDir(), "inpack"));
+        deleteTree(outDir);
+        jobPhase = "idle";
+        JSONObject done = new JSONObject();
+        done.put("ok", true);
+        done.put("locked", lock);
+        done.put("engineName", base + (lock ? ".engine" : ".exe"));
+        done.put("keyName", lock ? base + ".neg" : "");
+        done.put("engineSize", engineSize);
+        done.put("keySize", keySize);
+        done.put("files", res.optLong("files", 0));
+        done.put("dirs", res.optLong("dirs", 0));
+        done.put("elapsedMs", res.optLong("elapsedMs", 0));
+        done.put("savedTo", "下载/pakgate/");
+        return done.toString();
+    }
+
     private void deliverNativeResult(final String json) {
         synchronized (resultLock) {
             pendingResult = json;
@@ -805,6 +915,111 @@ public class MainActivity extends Activity {
             }
         } finally {
             c.close();
+        }
+    }
+
+    // 把选中的树整个拷进 cacheDir/inpack/<rootName>/（原生打包内核只认本地文件路径）
+    private String stageTree(Uri tree, String rootName) {
+        File base = new File(getCacheDir(), "inpack");
+        deleteTree(base);
+        File dest = new File(base, safeName(rootName));
+        if (!dest.mkdirs() && !dest.isDirectory()) {
+            jobPhase = "idle";
+            return null;
+        }
+        jobPhase = "stage";
+        stageDone = 0;
+        stageTotal = 0;
+        try {
+            stageTotal = treeBytes(tree, DocumentsContract.getTreeDocumentId(tree));
+        } catch (Exception ignored) {
+        }
+        if (!walkStage(tree, DocumentsContract.getTreeDocumentId(tree), dest, 0)) {
+            jobPhase = "idle";
+            return null;
+        }
+        return dest.getAbsolutePath();
+    }
+
+    // 先遍历一次算出全部文件字节数（给进度条用）
+    private long treeBytes(Uri tree, String docId) {
+        long total = 0;
+        Cursor c = null;
+        try {
+            Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+            c = getContentResolver().query(children, new String[]{
+                    DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                    DocumentsContract.Document.COLUMN_MIME_TYPE,
+                    DocumentsContract.Document.COLUMN_SIZE}, null, null, null);
+            if (c == null) return 0;
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String mime = c.getString(1);
+                long size = c.isNull(2) ? 0 : c.getLong(2);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    total += treeBytes(tree, id);
+                } else {
+                    total += size;
+                }
+            }
+        } catch (Exception ignored) {
+        } finally {
+            if (c != null) c.close();
+        }
+        return total;
+    }
+
+    // 递归拷树：目录 -> mkdirs（空目录也保留）；文件 -> 拷内容，名字过 safeName
+    private boolean walkStage(Uri tree, String docId, File dir, int depth) {
+        if (depth > 32) return true;
+        Uri children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, docId);
+        String[] cols = {
+                DocumentsContract.Document.COLUMN_DOCUMENT_ID,
+                DocumentsContract.Document.COLUMN_DISPLAY_NAME,
+                DocumentsContract.Document.COLUMN_MIME_TYPE,
+        };
+        Cursor c = null;
+        try {
+            c = getContentResolver().query(children, cols, null, null, null);
+            if (c == null) return true;
+            while (c.moveToNext()) {
+                String id = c.getString(0);
+                String name = c.getString(1);
+                String mime = c.getString(2);
+                if (DocumentsContract.Document.MIME_TYPE_DIR.equals(mime)) {
+                    File sub = new File(dir, safeName(name));
+                    if (!sub.exists() && !sub.mkdirs()) return false;
+                    if (!walkStage(tree, id, sub, depth + 1)) return false;
+                } else {
+                    File dst = new File(dir, safeName(name));
+                    File tmp = new File(dir, safeName(name) + ".part");
+                    Uri srcUri = DocumentsContract.buildDocumentUriUsingTree(tree, id);
+                    try (InputStream in = getContentResolver().openInputStream(srcUri);
+                         OutputStream out = new FileOutputStream(tmp)) {
+                        if (in == null) return false;
+                        byte[] buf = new byte[1 << 20];
+                        int n;
+                        while ((n = in.read(buf)) > 0) {
+                            out.write(buf, 0, n);
+                            stageDone += n;
+                        }
+                        out.flush();
+                    } catch (Exception e) {
+                        tmp.delete();
+                        return false;
+                    }
+                    if (dst.exists()) dst.delete();
+                    if (!tmp.renameTo(dst)) {
+                        tmp.delete();
+                        return false;
+                    }
+                }
+            }
+            return true;
+        } catch (Exception e) {
+            return false;
+        } finally {
+            if (c != null) c.close();
         }
     }
 
@@ -917,6 +1132,17 @@ public class MainActivity extends Activity {
             if ("publish".equals(ph)) {
                 return "publish," + pubDone.get() + "," + pubTotal.get();
             }
+            if ("pack".equals(ph)) {
+                String p = "0,0";
+                if (nativeOk) {
+                    try {
+                        p = MainActivity.nativeProgress();
+                    } catch (Throwable t) {
+                        p = "0,0";
+                    }
+                }
+                return "pack," + p;
+            }
             if ("unpack".equals(ph)) {
                 String p = "0,0";
                 if (nativeOk) {
@@ -978,6 +1204,28 @@ public class MainActivity extends Activity {
                 } catch (Throwable t) {
                     jobPhase = "idle";
                     json = "{\"ok\":false,\"error\":" + JSONObject.quote("解包出错：" + t) + "}";
+                }
+                deliverNativeResult(json);
+            }).start();
+        }
+
+        // JS 发起打包：立刻返回，后台线程跑，完成后回调 window.__pgNativeResult(json)
+        @JavascriptInterface
+        public void nativePack(final String rootName, final String password, final boolean lock) {
+            synchronized (resultLock) {
+                pendingResult = "";
+            }
+            if (!nativeOk) {
+                deliverNativeResult("{\"ok\":false,\"error\":\"原生内核没有加载\"}");
+                return;
+            }
+            new Thread(() -> {
+                String json;
+                try {
+                    json = doNativePack(rootName, password, lock);
+                } catch (Throwable t) {
+                    jobPhase = "idle";
+                    json = "{\"ok\":false,\"error\":" + JSONObject.quote("打包出错：" + t) + "}";
                 }
                 deliverNativeResult(json);
             }).start();
