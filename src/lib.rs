@@ -1,16 +1,19 @@
 // SPDX-License-Identifier: MIT
 // 青熵 pakgate 的共享库：加密、格式、归档、界面与命令行逻辑。
 
+#[cfg(feature = "gui")]
 pub mod cli;
 pub mod crypto;
 pub mod error;
 pub mod format;
 #[cfg(feature = "gui")]
 pub mod gui;
+#[cfg(feature = "legacy")]
 pub mod legacy_extra;
 pub mod ops;
 
 /// 界面起不来时弹个窗说明原因（GUI 程序没有控制台，错误会被吞掉）
+#[cfg(feature = "gui")]
 pub fn fatal_dialog(title: &str, message: &str) {
     #[cfg(windows)]
     {

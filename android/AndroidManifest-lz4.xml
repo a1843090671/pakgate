@@ -1,0 +1,34 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- LZ4 专属版（不含 zip/7z/rar/tar 等旧格式引擎，可与完整版 com.pakgate.full 共存） -->
+<manifest xmlns:android="http://schemas.android.com/apk/res/android"
+    package="com.pakgate.lz4"
+    android:versionCode="35"
+    android:versionName="0.1.25">
+
+    <!-- 安卓版只有这一个包（LZ4 专属版：只支持 pakgate LZ4 包，能解包也能打包），包名 com.pakgate.lz4 -->
+    <uses-sdk android:minSdkVersion="29" android:targetSdkVersion="34" />
+    <!-- 可选：开了「所有文件访问权限」后原生内核直接解到「下载/pakgate」，跳过缓存和逐个文件写入；不授权也能正常用 -->
+    <uses-permission android:name="android.permission.MANAGE_EXTERNAL_STORAGE" />
+
+    <application
+        android:allowBackup="false"
+        android:extractNativeLibs="true"
+        android:hardwareAccelerated="true"
+        android:icon="@mipmap/ic_launcher"
+        android:label="打包酱 · LZ4 版"
+        android:supportsRtl="true"
+        android:theme="@android:style/Theme.Material.Light.NoActionBar">
+
+        <activity
+            android:name="com.pakgate.app.MainActivity"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden|uiMode"
+            android:exported="true"
+            android:label="打包酱 · LZ4 版"
+            android:launchMode="singleTask">
+            <intent-filter>
+                <action android:name="android.intent.action.MAIN" />
+                <category android:name="android.intent.category.LAUNCHER" />
+            </intent-filter>
+        </activity>
+    </application>
+</manifest>

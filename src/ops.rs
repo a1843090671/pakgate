@@ -2,10 +2,13 @@ use std::fs::{self, File, OpenOptions};
 use std::collections::HashSet;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::time::Instant;
 
 use lz4_flex::frame::FrameDecoder;
 use rayon::prelude::*;
+#[cfg(feature = "legacy")]
 use unrar::Archive;
+#[cfg(feature = "legacy")]
 use zip::ZipArchive;
 
 use crate::crypto::{KeystreamReader, KeystreamWriter};
@@ -753,14 +756,24 @@ impl<'a, R: Read> ChunkDecoder<'a, R> {
                     return Ok(());
                 }
                 if zstd {
-                    let out = zstd::bulk::decompress(&c.comp[..c.clen], c.plen).map_err(|e| {
-                        io::Error::new(io::ErrorKind::InvalidData, format!("解压失败：{e}"))
-                    })?;
-                    if out.len() != c.plen {
-                        return Err(io::Error::new(io::ErrorKind::InvalidData, "分块长度对不上"));
+                    #[cfg(feature = "legacy")]
+                    {
+                        let out = zstd::bulk::decompress(&c.comp[..c.clen], c.plen).map_err(|e| {
+                            io::Error::new(io::ErrorKind::InvalidData, format!("解压失败：{e}"))
+                        })?;
+                        if out.len() != c.plen {
+                            return Err(io::Error::new(io::ErrorKind::InvalidData, "分块长度对不上"));
+                        }
+                        c.plain[..c.plen].copy_from_slice(&out);
+                        return Ok(());
                     }
-                    c.plain[..c.plen].copy_from_slice(&out);
-                    return Ok(());
+                    #[cfg(not(feature = "legacy"))]
+                    {
+                        return Err(io::Error::new(
+                            io::ErrorKind::InvalidData,
+                            "这个版本不支持 zstd 分块包（旧版 zstd 包请用完整版）",
+                        ));
+                    }
                 }
                 let out = lz4_flex::block::decompress_into(&c.comp[..c.clen], &mut c.plain[..c.plen])
                     .map_err(|e| {
@@ -1238,6 +1251,7 @@ pub fn unpack_plain(
 }
 
 /// 旧时代的压缩格式：能解，但快不了——慢的是格式里的算法，不是程序。
+#[cfg(feature = "legacy")]
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub enum LegacyKind {
     Zip,
@@ -1256,6 +1270,7 @@ pub enum LegacyKind {
     Lz4,
 }
 
+#[cfg(feature = "legacy")]
 impl LegacyKind {
     /// 新格式对应 legacy_extra 里的种类；zip/7z/rar 返回 None
     pub fn extra(self) -> Option<crate::legacy_extra::ExtraKind> {
@@ -1359,6 +1374,7 @@ impl LegacyKind {
 }
 
 /// 按文件名后缀判断是不是旧格式压缩包（长的复合后缀优先）
+#[cfg(feature = "legacy")]
 pub fn legacy_kind(path: &Path) -> Option<LegacyKind> {
     let name = path.file_name()?.to_string_lossy().to_ascii_lowercase();
     let has = |s: &str| name.ends_with(s);
@@ -1414,11 +1430,15 @@ pub enum Kind {
     Door,
     /// 上锁的数据文件（NEGENT04）
     Data,
+    #[cfg(feature = "legacy")]
     Zip,
+    #[cfg(feature = "legacy")]
     SevenZ,
     /// 认得出来但解不了
+    #[cfg(feature = "legacy")]
     Rar,
     /// tar 家族 / 单文件压缩流等其它旧格式
+    #[cfg(feature = "legacy")]
     LegacyExtra(LegacyKind),
 }
 
@@ -1427,22 +1447,34 @@ impl Kind {
         match self {
             Kind::Door => "pakgate 门",
             Kind::Data => "pakgate 数据",
+            #[cfg(feature = "legacy")]
             Kind::Zip => "zip",
+            #[cfg(feature = "legacy")]
             Kind::SevenZ => "7z",
+            #[cfg(feature = "legacy")]
             Kind::Rar => "rar",
+            #[cfg(feature = "legacy")]
             Kind::LegacyExtra(k) => k.name(),
         }
     }
 
     /// 能不能单凭这一个文件解出来
+    #[cfg(feature = "legacy")]
     pub fn openable(self) -> bool {
         matches!(
             self,
             Kind::Door | Kind::Zip | Kind::SevenZ | Kind::Rar | Kind::LegacyExtra(_)
         )
     }
+
+    /// 能不能单凭这一个文件解出来
+    #[cfg(not(feature = "legacy"))]
+    pub fn openable(self) -> bool {
+        matches!(self, Kind::Door)
+    }
 }
 
+#[cfg(feature = "legacy")]
 pub fn sniff(path: &Path) -> Option<Kind> {
     if sfx_info(path).is_some() {
         return Some(Kind::Door);
@@ -1500,7 +1532,24 @@ pub fn sniff(path: &Path) -> Option<Kind> {
     Some(kind)
 }
 
+/// LZ4 专属版（无 legacy）：只认门与上锁数据，其余一律认不出
+#[cfg(not(feature = "legacy"))]
+pub fn sniff(path: &Path) -> Option<Kind> {
+    if sfx_info(path).is_some() {
+        return Some(Kind::Door);
+    }
+    let mut f = File::open(path).ok()?;
+    let mut buf = [0u8; 512];
+    let n = f.read(&mut buf).unwrap_or(0);
+    let head = &buf[..n];
+    if head.starts_with(b"NEGENT04") {
+        return Some(Kind::Data);
+    }
+    None
+}
+
 /// 偷看解压后的前 512 字节，判断里面是不是 tar（偏移 257 处有 ustar 魔数）
+#[cfg(feature = "legacy")]
 fn peek_ustar(mut r: impl Read) -> bool {
     let mut buf = [0u8; 512];
     let mut n = 0;
@@ -1515,6 +1564,7 @@ fn peek_ustar(mut r: impl Read) -> bool {
 }
 
 /// 只看文件头：是不是旧格式压缩包（zip / 7z / rar / tar 家族 / 单文件压缩流）
+#[cfg(feature = "legacy")]
 pub fn sniff_legacy(path: &Path) -> Option<LegacyKind> {
     match sniff(path)? {
         Kind::Zip => Some(LegacyKind::Zip),
@@ -1542,6 +1592,7 @@ pub fn looks_like_password(e: &NegError) -> bool {
 
 
 /// 解旧格式压缩包。密码可留空；填了就当作需要密码。
+#[cfg(feature = "legacy")]
 pub fn unpack_legacy(
     src: &Path,
     out: &Path,
@@ -1555,6 +1606,7 @@ pub fn unpack_legacy(
     unpack_legacy_as(src, kind, out, password, progress)
 }
 
+#[cfg(feature = "legacy")]
 fn unpack_legacy_as(
     src: &Path,
     kind: LegacyKind,
@@ -1746,15 +1798,19 @@ fn extract_layer(
 ) -> NegResult<PathBuf> {
     let out = work.join(stem_of(src));
     match kind {
+        #[cfg(feature = "legacy")]
         Kind::Zip => {
             unpack_legacy_as(src, LegacyKind::Zip, &out, password, progress)?;
         }
+        #[cfg(feature = "legacy")]
         Kind::SevenZ => {
             unpack_legacy_as(src, LegacyKind::SevenZ, &out, password, progress)?;
         }
+        #[cfg(feature = "legacy")]
         Kind::Rar => {
             unpack_legacy_as(src, LegacyKind::Rar, &out, password, progress)?;
         }
+        #[cfg(feature = "legacy")]
         Kind::LegacyExtra(k) => {
             unpack_legacy_as(src, k, &out, password, progress)?;
         }
@@ -1789,6 +1845,188 @@ fn safe_join(root: &Path, name: &str) -> Option<PathBuf> {
     Some(out)
 }
 
+/// 安卓实验：写盘并发上限（vc26 收敛到 4；PC 保持原有并行度）
+pub const WRITE_WORKERS: usize = 4;
+
+/// 安卓 LZ4 小文件刷盘默认线程数（按父目录分派后跨目录并行；PC 同为 8）
+pub const FLUSH_WORKERS: usize = 8;
+
+fn write_workers() -> usize {
+    if cfg!(target_os = "android") {
+        WRITE_WORKERS
+    } else {
+        8
+    }
+}
+
+pub static ST_CREATE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_WRITE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_SEND_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_FIRST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(u64::MAX);
+pub static ST_LAST_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_BIG: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_WORKERS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_BIG_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_DECODER_END_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static ST_CLOSE_US: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+pub static WORK_REPORT: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+pub fn work_report_json() -> String {
+    let g = WORK_REPORT.lock().unwrap_or_else(|p| p.into_inner());
+    format!("[{}]", g.join(","))
+}
+
+fn knob_file() -> String {
+    std::fs::read_to_string("/sdcard/Download/pakgate_knob.txt").unwrap_or_default()
+}
+
+fn knob_flag(key: &str) -> bool {
+    knob_file().lines().any(|l| {
+        let l = l.trim();
+        l == format!("{key}=1") || l == format!("{key}=true")
+    })
+}
+
+fn knob_write_workers() -> Option<usize> {
+    for l in knob_file().lines() {
+        let l = l.trim();
+        if let Some(v) = l.strip_prefix("write_workers=") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if (1..=16).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn knob_chan() -> Option<usize> {
+    for l in knob_file().lines() {
+        let l = l.trim();
+        if let Some(v) = l.strip_prefix("chan=") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if (1..=64).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+fn knob_split() -> Option<usize> {
+    for l in knob_file().lines() {
+        let l = l.trim();
+        if let Some(v) = l.strip_prefix("split=") {
+            if let Ok(n) = v.trim().parse::<usize>() {
+                if (2..=16).contains(&n) {
+                    return Some(n);
+                }
+            }
+        }
+    }
+    None
+}
+
+pub fn za_knob_code() -> u64 {
+    let mut c = 0u64;
+    if knob_flag("za_style") {
+        c |= 1;
+    }
+    if knob_flag("za_utime") {
+        c |= 2;
+    }
+    if knob_flag("za_nodata") {
+        c |= 4;
+    }
+    c
+}
+
+/// 自测开关：旋钮文件里 selftest=1 时，在 App 进程内跑一次建文件基准
+pub fn selftest_requested() -> bool {
+    knob_flag("selftest")
+}
+
+/// App 进程内自测：8 线程 × 8 目录 × 100 个 340KB 文件，建完即删。
+/// 返回 (成功文件数, 总 MB, 耗时 ms)。
+pub fn selftest_create(root: &Path) -> (u64, u64, u64) {
+    let base = root.join(".pakgate_bench");
+    let _ = fs::remove_dir_all(&base);
+    for i in 0..8 {
+        let _ = fs::create_dir_all(base.join(format!("d{i}")));
+    }
+    let base = std::sync::Arc::new(base);
+    let t0 = Instant::now();
+    let mut hs = Vec::new();
+    for t in 0..8usize {
+        let b = std::sync::Arc::clone(&base);
+        hs.push(std::thread::spawn(move || -> u64 {
+            let buf = vec![b'a'; 340 * 1024];
+            let mut ok = 0u64;
+            for i in 0..100usize {
+                let p = b.join(format!("d{t}")).join(format!("f{i}.dat"));
+                if let Ok(mut f) = File::create(&p) {
+                    if f.write_all(&buf).is_ok() {
+                        ok += 1;
+                    }
+                }
+            }
+            ok
+        }));
+    }
+    let mut files = 0u64;
+    for h in hs {
+        if let Ok(n) = h.join() {
+            files += n;
+        }
+    }
+    let ms = t0.elapsed().as_millis() as u64;
+    let _ = fs::remove_dir_all(&*base);
+    let mb = files * 340 / 1024;
+    (files, mb, ms)
+}
+
+/// ZIP 解压线程数：Android 上 cpuset 可能把 available_parallelism 限小，
+/// /sys/devices/system/cpu/present 才是机器核数；读不到（Windows 等）时行为不变。
+pub fn zip_thread_count() -> usize {
+    let avail = std::thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1);
+    // Android 上 cpuset 可能把 available_parallelism 限小；/sys 的 present 才是机器核数
+    let from_sys = std::fs::read_to_string("/sys/devices/system/cpu/present")
+        .ok()
+        .and_then(|s| parse_cpu_list(&s))
+        .unwrap_or(0);
+    avail.max(from_sys).max(1)
+}
+
+fn parse_cpu_list(s: &str) -> Option<usize> {
+    // 形如 "0-7" / "0" / "0-3,4-7" → 核数
+    let mut n = 0usize;
+    for part in s.trim().split(',') {
+        let part = part.trim();
+        if part.is_empty() {
+            continue;
+        }
+        let mut it = part.splitn(2, '-');
+        let a: usize = it.next()?.parse().ok()?;
+        let b = match it.next() {
+            Some(x) => x.parse().ok()?,
+            None => a,
+        };
+        if b >= a {
+            n += b - a + 1;
+        }
+    }
+    if n == 0 {
+        None
+    } else {
+        Some(n)
+    }
+}
+
+#[cfg(feature = "legacy")]
 fn unpack_zip(
     src: &Path,
     out: &Path,
@@ -1852,10 +2090,7 @@ fn unpack_zip(
     let err_slot: Arc<Mutex<Option<NegError>>> = Arc::new(Mutex::new(None));
     let files_ok = Arc::new(AtomicU64::new(0));
 
-    let n_threads = thread::available_parallelism()
-        .map(|n| n.get())
-        .unwrap_or(1)
-        .min(8);
+    let n_threads = zip_thread_count().min(knob_write_workers().unwrap_or_else(write_workers)).max(1);
     let n_tasks = tasks.len() as u64;
     let total_max = total.max(1);
 
@@ -1995,6 +2230,7 @@ fn unpack_zip(
     Ok((files, dirs))
 }
 
+#[cfg(feature = "legacy")]
 fn unpack_7z(
     src: &Path,
     out: &Path,
@@ -2004,11 +2240,11 @@ fn unpack_7z(
     progress(0, 1);
     match password {
         Some(pw) => {
-            sevenz_rust::decompress_file_with_password(src, out, pw.into())
+            sevenz_turbo::decompress_file_with_password(src, out, pw.into())
                 .map_err(|e| NegError::Io(format!("解压 7z 失败（密码不对？）：{e}")))?;
         }
         None => {
-            sevenz_rust::decompress_file(src, out)
+            sevenz_turbo::decompress_file(src, out)
                 .map_err(|e| NegError::Io(format!("解压 7z 失败（可能需要密码）：{e}")))?;
         }
     }
@@ -2018,6 +2254,7 @@ fn unpack_7z(
 }
 
 /// 把 unrar 的错误翻成人话：密码类错误要能被 looks_like_password 认出来
+#[cfg(feature = "legacy")]
 fn rar_err(e: unrar::error::UnrarError, password_given: bool) -> NegError {
     let m = e.to_string().to_lowercase();
     if password_given || m.contains("password") || m.contains("encrypt") {
@@ -2028,6 +2265,7 @@ fn rar_err(e: unrar::error::UnrarError, password_given: bool) -> NegError {
 }
 
 /// RAR 只能顺序解，按文件粒度上报进度。
+#[cfg(feature = "legacy")]
 fn unpack_rar(
     src: &Path,
     out: &Path,
@@ -2304,6 +2542,20 @@ fn write_archive<W: Write>(
 }
 
 fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
+    let st_t0 = Instant::now();
+    use std::sync::atomic::Ordering as AOrd;
+    use std::sync::{Arc, Mutex};
+    ST_CREATE_US.store(0, AOrd::Relaxed);
+    ST_WRITE_US.store(0, AOrd::Relaxed);
+    ST_SEND_US.store(0, AOrd::Relaxed);
+    ST_FIRST_US.store(u64::MAX, AOrd::Relaxed);
+    ST_LAST_US.store(0, AOrd::Relaxed);
+    ST_BIG.store(0, AOrd::Relaxed);
+    ST_WORKERS.store(0, AOrd::Relaxed);
+    ST_BIG_US.store(0, AOrd::Relaxed);
+    ST_DECODER_END_US.store(0, AOrd::Relaxed);
+    ST_CLOSE_US.store(0, AOrd::Relaxed);
+    if let Ok(mut g) = WORK_REPORT.lock() { g.clear(); }
     let mut magic = [0u8; 8];
     r.read_exact(&mut magic).map_err(|e| io_err("读取归档头失败", e))?;
     if magic != ARCHIVE_MAGIC {
@@ -2335,6 +2587,10 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
     fs::create_dir_all(out_dir)
         .map_err(|e| io_err(&format!("创建目录失败 {}", out_dir.display()), e))?;
 
+    if knob_flag("nomedia") {
+        let _ = fs::write(out_dir.join(".nomedia"), b"");
+    }
+
     // 小文件批处理阈值：< 4 MiB 视为小文件；批内累计 ≥ 16 MiB 或 ≥ 64 个文件即并行刷盘。
     const BIG_FILE: u64 = 4 << 20;
     const BATCH_BYTES: u64 = 16 << 20;
@@ -2355,24 +2611,174 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
             .map_err(|e| io_err(&format!("创建目录失败 {}", d.display()), e))?;
     }
 
-    // 刷盘线程：小文件批次交给它在后台 rayon 并行写，解码不用停下来等落盘。
-    // 队列只放 2 批，解码跑太快时会在这里等一等，避免内存无限堆积。
-    let (flush_tx, flush_rx) = std::sync::mpsc::sync_channel::<Vec<(PathBuf, Vec<u8>)>>(2);
-    let flusher = std::thread::spawn(move || -> NegResult<()> {
-        for batch in flush_rx {
-            batch
-                .par_iter()
-                .try_for_each(|(path, data)| -> NegResult<()> {
+    // vc36 实验：ZA 同款写序列 —— 单线程、按归档条目顺序、逐文件 CREATE → 写 → (可选 utime) → CLOSEW。
+    // 旋钮：za_style=1 开启；za_utime=1 写完 set_modified；za_nodata=1 只 create+close 不读不写。
+    let za = za_knob_code();
+    if (za & 1) != 0 {
+        let utime = (za & 2) != 0;
+        let nodata = (za & 4) != 0;
+        let mut zfiles = 0u64;
+        let mut zdirs = 0u64;
+        let mtime = std::time::SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_600_000_000);
+        let mut buf = vec![0u8; 1 << 20];
+        for (is_dir, rel, size) in &entries {
+            let target = out_dir.join(rel);
+            if *is_dir {
+                zdirs += 1;
+                continue;
+            }
+            ST_FIRST_US.fetch_min(st_t0.elapsed().as_micros() as u64, AOrd::Relaxed);
+            let t1 = Instant::now();
+            let mut f = File::create(&target)
+                .map_err(|e| io_err(&format!("创建文件失败 {}", target.display()), e))?;
+            ST_CREATE_US.fetch_add(t1.elapsed().as_micros() as u64, AOrd::Relaxed);
+            let t2 = Instant::now();
+            if !nodata {
+                let mut remaining = *size;
+                while remaining > 0 {
+                    let want = remaining.min(buf.len() as u64) as usize;
+                    r.read_exact(&mut buf[..want]).map_err(|_| NegError::Corrupt)?;
+                    f.write_all(&buf[..want]).map_err(|e| io_err("写出文件失败", e))?;
+                    remaining -= want as u64;
+                }
+            }
+            ST_WRITE_US.fetch_add(t2.elapsed().as_micros() as u64, AOrd::Relaxed);
+            if utime {
+                let _ = f.set_modified(mtime);
+            }
+            let t3 = Instant::now();
+            drop(f);
+            ST_CLOSE_US.fetch_add(t3.elapsed().as_micros() as u64, AOrd::Relaxed);
+            zfiles += 1;
+        }
+        ST_WORKERS.store(1, AOrd::Relaxed);
+        ST_DECODER_END_US.store(st_t0.elapsed().as_micros() as u64, AOrd::Relaxed);
+        ST_LAST_US.fetch_max(st_t0.elapsed().as_micros() as u64, AOrd::Relaxed);
+        return Ok((zfiles, zdirs));
+    }
+
+    // 刷盘线程（vc33）：同一目录被多线程同时 create 会撞 FUSE 目录锁（8 线程挤一个目录最多 ~123 个/秒，
+    // 线程分散在互不相同的目录可达 ~236 个/秒）。因此普通目录整目录归一个线程（按字节+文件数权重 LPT 均衡），
+    // 只有超大目录（>=512 个文件，如 pictures 688）才拆成 2 份给 2 个线程，其余线程服务别的目录。
+    let mut dir_files: std::collections::HashMap<PathBuf, Vec<(PathBuf, usize)>> =
+        std::collections::HashMap::new();
+    for (is_dir, rel, size) in &entries {
+        if !*is_dir && *size < BIG_FILE {
+            let target = out_dir.join(rel);
+            if let Some(parent) = target.parent() {
+                dir_files
+                    .entry(parent.to_path_buf())
+                    .or_default()
+                    .push((target, *size as usize));
+            }
+        }
+    }
+    let n_flush = knob_write_workers().unwrap_or(FLUSH_WORKERS).max(1);
+    let mut dir_group: Vec<(PathBuf, Vec<(PathBuf, usize)>)> = dir_files.into_iter().collect();
+    dir_group.sort_by(|a, b| {
+        let wa: usize = a.1.iter().map(|(_, s)| *s + 100 * 1024).sum();
+        let wb: usize = b.1.iter().map(|(_, s)| *s + 100 * 1024).sum();
+        wb.cmp(&wa).then_with(|| a.0.cmp(&b.0))
+    });
+    let mut loads = vec![0usize; n_flush];
+    let mut file_worker: std::collections::HashMap<PathBuf, usize> = std::collections::HashMap::new();
+    for (_, files) in dir_group {
+        let mut chunks: Vec<Vec<(PathBuf, usize)>> = Vec::new();
+        let parts = if files.len() >= 512 && n_flush >= 2 {
+            knob_split().unwrap_or(2).min(n_flush).min(files.len())
+        } else {
+            1
+        };
+        if parts <= 1 {
+            chunks.push(files);
+        } else {
+            let per = (files.len() + parts - 1) / parts;
+            let mut it = files.into_iter();
+            loop {
+                let c: Vec<(PathBuf, usize)> = it.by_ref().take(per).collect();
+                if c.is_empty() {
+                    break;
+                }
+                chunks.push(c);
+            }
+        }
+        for chunk in chunks {
+            let weight: usize = chunk.iter().map(|(_, sz)| *sz + 100 * 1024).sum();
+            let mut w = 0usize;
+            for i in 1..n_flush {
+                if loads[i] < loads[w] {
+                    w = i;
+                }
+            }
+            loads[w] += weight;
+            for (p, _) in chunk {
+                file_worker.insert(p, w);
+            }
+        }
+    }
+    ST_WORKERS.store(n_flush as u64, AOrd::Relaxed);
+
+    let (flush_tx, flush_rx_inner) = std::sync::mpsc::sync_channel::<Vec<(PathBuf, Vec<u8>)>>(knob_chan().unwrap_or(8));
+    let flush_rx = Arc::new(Mutex::new(flush_rx_inner));
+    let mut senders: Vec<std::sync::mpsc::SyncSender<Vec<(PathBuf, Vec<u8>)>>> = Vec::with_capacity(n_flush);
+    for _ in 0..n_flush {
+        senders.push(flush_tx.clone());
+    }
+    drop(flush_tx);
+    let mut flushers = Vec::with_capacity(n_flush);
+    for w in 0..n_flush {
+        let rx = Arc::clone(&flush_rx);
+        let st_start = st_t0;
+        flushers.push(std::thread::spawn(move || -> NegResult<()> {
+            let mut w_files = 0u64;
+            let mut w_bytes = 0u64;
+            let mut w_create = 0u64;
+            let mut w_close = 0u64;
+            loop {
+                let batch = {
+                    let g = rx.lock().unwrap_or_else(|p| p.into_inner());
+                    g.recv()
+                };
+                let batch = match batch {
+                    Ok(b) => b,
+                    Err(_) => break,
+                };
+                ST_FIRST_US.fetch_min(st_start.elapsed().as_micros() as u64, AOrd::Relaxed);
+                for (path, data) in &batch {
+                    let t1 = Instant::now();
                     let mut f = File::create(path)
                         .map_err(|e| io_err(&format!("创建文件失败 {}", path.display()), e))?;
+                    let c_us = t1.elapsed().as_micros() as u64;
+                    ST_CREATE_US.fetch_add(c_us, AOrd::Relaxed);
+                    w_create += c_us;
+                    let t2 = Instant::now();
                     f.write_all(data).map_err(|e| io_err("写出文件失败", e))?;
-                    Ok(())
-                })?;
-        }
-        Ok(())
-    });
-    let send_batch = |tx: &std::sync::mpsc::SyncSender<Vec<(PathBuf, Vec<u8>)>>,
-                      batch: &mut Vec<(PathBuf, Vec<u8>)>,
+                    ST_WRITE_US.fetch_add(t2.elapsed().as_micros() as u64, AOrd::Relaxed);
+                    let t3 = Instant::now();
+                    drop(f);
+                    let cl_us = t3.elapsed().as_micros() as u64;
+                    ST_CLOSE_US.fetch_add(cl_us, AOrd::Relaxed);
+                    w_close += cl_us;
+                    w_files += 1;
+                    w_bytes += data.len() as u64;
+                }
+            }
+            ST_LAST_US.fetch_max(st_start.elapsed().as_micros() as u64, AOrd::Relaxed);
+            if let Ok(mut g) = WORK_REPORT.lock() {
+                g.push(format!(
+                    "{{\"w\":{},\"files\":{},\"mb\":{},\"createMs\":{},\"closeMs\":{},\"endMs\":{}}}",
+                    w,
+                    w_files,
+                    w_bytes / 1048576,
+                    w_create / 1000,
+                    w_close / 1000,
+                    st_start.elapsed().as_millis()
+                ));
+            }
+            Ok(())
+        }));
+    }
+    let send_batch = |batch: &mut Vec<(PathBuf, Vec<u8>)>,
                       batch_bytes: &mut u64|
      -> NegResult<()> {
         if batch.is_empty() {
@@ -2380,8 +2786,21 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
         }
         let b = std::mem::take(batch);
         *batch_bytes = 0;
-        tx.send(b)
-            .map_err(|_| NegError::Io("写出文件失败：刷盘线程已退出".into()))
+        let mut routes: Vec<Vec<(PathBuf, Vec<u8>)>> = (0..n_flush).map(|_| Vec::new()).collect();
+        for item in b {
+            let w = file_worker.get(&item.0).copied().unwrap_or(0);
+            routes[w].push(item);
+        }
+        for (w, items) in routes.into_iter().enumerate() {
+            if items.is_empty() {
+                continue;
+            }
+            let ts = Instant::now();
+            let r = senders[w].send(items);
+            ST_SEND_US.fetch_add(ts.elapsed().as_micros() as u64, AOrd::Relaxed);
+            r.map_err(|_| NegError::Io("写出文件失败：刷盘线程已退出".into()))?;
+        }
+        Ok(())
     };
 
     let mut files = 0u64;
@@ -2396,8 +2815,10 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
                 // 目录已在预创建阶段建立；计数仍按条目原样统计（重复也计数）。
                 dirs += 1;
             } else if size >= BIG_FILE {
+                ST_BIG.fetch_add(1, AOrd::Relaxed);
+                let tb0 = Instant::now();
                 // 大文件之前必须先把挂起的小文件批次交出去。
-                send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+                send_batch(&mut batch, &mut batch_bytes)?;
                 // 大文件：单独一个写盘线程顺序写（实测比多线程按偏移写还快），
                 // 缓冲循环复用，不再每块重新分配清零 4MB。
                 let fout = File::create(&target)
@@ -2449,6 +2870,7 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
                     read_res.and(write_res)
                 });
                 res?;
+                ST_BIG_US.fetch_add(tb0.elapsed().as_micros() as u64, AOrd::Relaxed);
                 files += 1;
             } else {
                 // 小文件：按归档顺序完整读入内存攒批，读不满即视为归档损坏。
@@ -2458,18 +2880,27 @@ fn read_archive<R: Read>(r: &mut R, out_dir: &Path) -> NegResult<(u64, u64)> {
                 batch.push((target, data));
                 files += 1;
                 if batch_bytes >= BATCH_BYTES || batch.len() >= BATCH_FILES {
-                    send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+                    send_batch(&mut batch, &mut batch_bytes)?;
                 }
             }
         }
-        send_batch(&flush_tx, &mut batch, &mut batch_bytes)?;
+        send_batch(&mut batch, &mut batch_bytes)?;
+        ST_DECODER_END_US.store(st_t0.elapsed().as_micros() as u64, AOrd::Relaxed);
         Ok(())
     })();
-    drop(flush_tx);
-    let flushed = match flusher.join() {
-        Ok(r) => r,
-        Err(_) => Err(NegError::Io("写出文件失败：刷盘线程异常退出".into())),
-    };
+    drop(senders);
+    let mut flushed: NegResult<()> = Ok(());
+    for h in flushers {
+        let r = match h.join() {
+            Ok(r) => r,
+            Err(_) => Err(NegError::Io("写出文件失败：刷盘线程异常退出".into())),
+        };
+        if let Err(e) = r {
+            if flushed.is_ok() {
+                flushed = Err(e);
+            }
+        }
+    }
     result?;
     flushed?;
     Ok((files, dirs))

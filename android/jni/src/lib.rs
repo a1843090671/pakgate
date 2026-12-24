@@ -4,7 +4,7 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Instant;
+use std::time::{Instant, SystemTime, UNIX_EPOCH};
 
 use jni::objects::{JClass, JString};
 use jni::sys::{jboolean, jstring};
@@ -64,7 +64,29 @@ fn stem(name: &str) -> String {
     }
 }
 
+/// LZ4 专属版辅助：只看文件头魔数，判断它是不是旧格式压缩包（zip/7z/rar/tar/gz/bz2/xz/zst/lz4）。
+/// 上锁数据文件（.engine）头是密文，不会命中这里，所以没给钥匙时仍按「上锁了」提示。
+#[cfg(not(feature = "legacy"))]
+fn looks_like_legacy_magic(path: &Path) -> bool {
+    use std::io::Read;
+    let Ok(mut f) = fs::File::open(path) else { return false };
+    let mut b = [0u8; 512];
+    let n = f.read(&mut b).unwrap_or(0);
+    let h = &b[..n];
+    h.starts_with(b"PK\x03\x04")
+        || h.starts_with(b"PK\x05\x06")
+        || h.starts_with(b"7z\xBC\xAF\x27\x1C")
+        || h.starts_with(b"Rar!\x1A\x07")
+        || h.starts_with(b"\x1f\x8b")
+        || h.starts_with(b"BZh")
+        || h.starts_with(&[0xFD, b'7', b'z', b'X', b'Z', 0])
+        || h.starts_with(&[0x28, 0xB5, 0x2F, 0xFD])
+        || h.starts_with(&[0x04, 0x22, 0x4D, 0x18])
+        || (h.len() >= 262 && &h[257..262] == b"ustar")
+}
+
 fn describe_format(engine: &Path) -> String {
+    #[cfg(feature = "legacy")]
     if let Some(k) = ops::legacy_kind(engine).or_else(|| ops::sniff_legacy(engine)) {
         return k.name().to_string();
     }
@@ -134,6 +156,16 @@ fn friendly_error(e: &NegError, had_pw: bool) -> String {
     }
 }
 
+fn spawn_trash_delete(tp: PathBuf) {
+    std::thread::spawn(move || {
+        if tp.is_dir() {
+            let _ = fs::remove_dir_all(&tp);
+        } else {
+            let _ = fs::remove_file(&tp);
+        }
+    });
+}
+
 /// 解包核心：返回给 Java 的 JSON。out_root 是应用缓存里的空目录，实际结果在 out_root/<name>。
 pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> String {
     let t0 = Instant::now();
@@ -160,28 +192,75 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
         return err_json("ERR_IO", &format!("创建输出目录失败：{e}"));
     }
     let out = out_root_p.join(&name);
-    let _ = fs::remove_dir_all(&out);
-    let _ = fs::remove_file(&out);
+    let mut selftest_note = String::new();
+    if ops::selftest_requested() {
+        let (nf, mb, ms) = ops::selftest_create(out_root_p);
+        selftest_note = format!(
+            ",\"selftestFiles\":{},\"selftestMb\":{},\"selftestMs\":{}",
+            nf, mb, ms
+        );
+    }
+    let t_rm0 = Instant::now();
+    // vc28：旧输出目录不再同步删（1714 个文件要 10.7s）——先改名挪开（瞬时），再交给后台线程删
+    let mut trash: Option<PathBuf> = None;
+    if out.exists() {
+        let stamp = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis())
+            .unwrap_or(0);
+        let tp = out_root_p.join(format!(".pkgate_old_{}_{}", name, stamp));
+        if fs::rename(&out, &tp).is_ok() {
+            trash = Some(tp);
+        } else {
+            let _ = fs::remove_dir_all(&out);
+        }
+    }
+    let rm_us = t_rm0.elapsed().as_micros() as u64;
 
     let try_once = |pw: Option<&str>, prog: &mut dyn FnMut(u64, u64)| -> NegResult<ops::UnpackInfo> {
+        #[cfg(feature = "legacy")]
+        {
+            match ops::sniff(engine) {
+                Some(ops::Kind::Zip)
+                | Some(ops::Kind::SevenZ)
+                | Some(ops::Kind::Rar)
+                | Some(ops::Kind::LegacyExtra(_)) => ops::unpack_legacy(engine, &out, pw, prog),
+                Some(ops::Kind::Data) => {
+                    let k = key_path.ok_or(NegError::NoKey)?;
+                    ops::unpack(engine, k, &out, pw, prog)
+                }
+                _ => {
+                    let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
+                    if unlocked {
+                        ops::unpack_plain(engine, &out, pw, prog)
+                    } else {
+                        let k = key_path.ok_or(NegError::NoKey)?;
+                        ops::unpack(engine, k, &out, pw, prog)
+                    }
+                }
+            }
+        }
+        #[cfg(not(feature = "legacy"))]
         match ops::sniff(engine) {
-            Some(ops::Kind::Zip)
-            | Some(ops::Kind::SevenZ)
-            | Some(ops::Kind::Rar)
-            | Some(ops::Kind::LegacyExtra(_)) => ops::unpack_legacy(engine, &out, pw, prog),
             Some(ops::Kind::Data) => {
                 let k = key_path.ok_or(NegError::NoKey)?;
                 ops::unpack(engine, k, &out, pw, prog)
             }
-            _ => {
-                let unlocked = matches!(ops::sfx_info(engine), Some(i) if !i.locked);
-                if unlocked {
-                    ops::unpack_plain(engine, &out, pw, prog)
-                } else {
+            _ => match ops::sfx_info(engine) {
+                Some(i) if !i.locked => ops::unpack_plain(engine, &out, pw, prog),
+                Some(_) => {
                     let k = key_path.ok_or(NegError::NoKey)?;
                     ops::unpack(engine, k, &out, pw, prog)
                 }
-            }
+                // 上锁数据文件（.engine）文件头是密文，sniff 认不出；给了钥匙就按上锁数据解
+                None => match key_path {
+                    Some(k) => ops::unpack(engine, k, &out, pw, prog),
+                    None if looks_like_legacy_magic(engine) => Err(NegError::Io(
+                        "这个文件不是 pakgate 包；LZ4 专属版只支持 pakgate LZ4 包，zip / 7z / rar / tar 等旧格式请用完整版。".into(),
+                    )),
+                    None => Err(NegError::NoKey),
+                },
+            },
         }
     };
 
@@ -202,6 +281,7 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
     }
     let mut last_err: Option<NegError> = None;
     let mut opened: Option<ops::UnpackInfo> = None;
+    let t_core0 = Instant::now();
     for pw in attempts {
         match try_once(pw, &mut prog) {
             Ok(info) => {
@@ -218,6 +298,8 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
         }
     }
 
+    let core_us = t_core0.elapsed().as_micros() as u64;
+
     let info = match opened {
         Some(i) => i,
         None => {
@@ -227,30 +309,62 @@ pub fn unpack_impl(pkg: &str, key: &str, password: &str, out_root: &str) -> Stri
             } else {
                 friendly_error(&e, !candidates.is_empty())
             };
+            if let Some(tp) = trash.take() {
+                spawn_trash_delete(tp);
+            }
             return err_json(e.code(), &msg);
         }
     };
 
+    let stat_us;
     let (size, files, dirs) = if info.is_dir {
+        let t_st0 = Instant::now();
         let (sz, _) = dir_stats(&info.out);
+        stat_us = t_st0.elapsed().as_micros() as u64;
         (sz, info.files, info.dirs)
     } else {
         let sz = fs::metadata(&info.out).map(|m| m.len()).unwrap_or(0);
+        stat_us = 0;
         (sz, 1, 0)
     };
     let elapsed = t0.elapsed().as_millis() as u64;
-    format!(
-        "{{\"ok\":true,\"kind\":{},\"isDir\":{},\"name\":{},\"out\":{},\"format\":{},\"files\":{},\"dirs\":{},\"size\":{},\"elapsedMs\":{}}}",
-        jstr(if info.is_dir { "archive" } else { "file" }),
-        info.is_dir,
-        jstr(&name),
-        jstr(&info.out.to_string_lossy()),
-        jstr(&format),
-        files,
-        dirs,
-        size,
-        elapsed
-    )
+    let first_us = {
+        let f = ops::ST_FIRST_US.load(Ordering::Relaxed);
+        if f == u64::MAX { 0 } else { f }
+    };
+    if let Some(tp) = trash.take() {
+        spawn_trash_delete(tp);
+    }
+        format!(
+            "{{\"ok\":true,\"kind\":{},\"isDir\":{},\"name\":{},\"out\":{},\"format\":{},\"files\":{},\"dirs\":{},\"size\":{},\"elapsedMs\":{},\"zipThreads\":{},\"writeThreads\":{},\"flushWorkers\":{}{},\"rmUs\":{},\"coreUs\":{},\"statUs\":{},\"stCreateUs\":{},\"stWriteUs\":{},\"stSendUs\":{},\"stFirstUs\":{},\"stLastUs\":{},\"stBig\":{},\"bigUs\":{},\"decEndUs\":{},\"closeUs\":{},\"za\":{},\"workStats\":{}}}",
+            jstr(if info.is_dir { "archive" } else { "file" }),
+            info.is_dir,
+            jstr(&name),
+            jstr(&info.out.to_string_lossy()),
+            jstr(&format),
+            files,
+            dirs,
+            size,
+            elapsed,
+            ops::zip_thread_count(),
+            ops::WRITE_WORKERS,
+            ops::ST_WORKERS.load(Ordering::Relaxed),
+            selftest_note,
+            rm_us,
+            core_us,
+            stat_us,
+            ops::ST_CREATE_US.load(Ordering::Relaxed),
+            ops::ST_WRITE_US.load(Ordering::Relaxed),
+            ops::ST_SEND_US.load(Ordering::Relaxed),
+            first_us,
+            ops::ST_LAST_US.load(Ordering::Relaxed),
+            ops::ST_BIG.load(Ordering::Relaxed),
+            ops::ST_BIG_US.load(Ordering::Relaxed),
+            ops::ST_DECODER_END_US.load(Ordering::Relaxed),
+            ops::ST_CLOSE_US.load(Ordering::Relaxed),
+            ops::za_knob_code(),
+            jstr(&ops::work_report_json())
+        )
 }
 
 /// 识别格式：给网页版在 JS 内核认不出（不是 pakgate 包）时兜底。
@@ -259,6 +373,7 @@ pub fn inspect_impl(pkg: &str, _key: &str) -> String {
     let resolved = ops::resolve_package(pkg_path);
     let engine = resolved.as_deref().unwrap_or(pkg_path);
 
+    #[cfg(feature = "legacy")]
     if let Some(k) = ops::sniff_legacy(engine).or_else(|| ops::legacy_kind(engine)) {
         return format!(
             "{{\"ok\":true,\"pakgate\":false,\"format\":{},\"note\":{}}}",
@@ -277,10 +392,13 @@ pub fn inspect_impl(pkg: &str, _key: &str) -> String {
     if matches!(ops::sniff(engine), Some(ops::Kind::Data)) {
         return "{\"ok\":true,\"pakgate\":true,\"locked\":true,\"password\":false,\"format\":\"pakgate · 上锁数据\"}".into();
     }
-    err_json(
-        "ERR_UNKNOWN",
-        "认不出这个格式：不是 pakgate 包，也不是 zip / 7z / rar / tar / gz / bz2 / xz / zst / lz4。",
-    )
+    #[cfg(feature = "legacy")]
+    let unknown_msg =
+        "认不出这个格式：不是 pakgate 包，也不是 zip / 7z / rar / tar / gz / bz2 / xz / zst / lz4。";
+    #[cfg(not(feature = "legacy"))]
+    let unknown_msg =
+        "认不出这个格式：这个版本只支持 pakgate LZ4 包（zip / 7z / rar / tar 等旧格式请用完整版）。";
+    err_json("ERR_UNKNOWN", unknown_msg)
 }
 
 /// 打包核心：sfx=false 输出「上锁数据 .engine + 钥匙 .neg」；
@@ -509,6 +627,7 @@ mod tests {
         assert_eq!(stem("noext"), "noext");
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn zip_roundtrip() {
         let d = tmp("zip");
@@ -535,6 +654,7 @@ mod tests {
         assert_eq!(find_file(&out.join("demo"), "data.bin").unwrap(), vec![0u8, 1, 2, 255, 254, 0, 7]);
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn legacy_tar_family_and_streams() {
         let d = tmp("legacy");
@@ -604,6 +724,7 @@ mod tests {
         }
     }
 
+    #[cfg(feature = "legacy")]
     #[test]
     fn sevenz_roundtrip() {
         let d = tmp("7z");
@@ -612,7 +733,7 @@ mod tests {
         fs::write(src.join("one.txt"), b"seven zip content").unwrap();
         fs::write(src.join("inner/two.txt"), b"second file").unwrap();
         let zpath = d.join("pack.7z");
-        sevenz_rust::compress_to_path(&src, &zpath).unwrap();
+        sevenz_turbo::compress_to_path(&src, &zpath).unwrap();
         let out = tmp("7z_out");
         let j = unpack_impl(zpath.to_str().unwrap(), "", "", out.to_str().unwrap());
         assert!(j.contains("\"ok\":true"), "{j}");
@@ -849,18 +970,21 @@ mod tests {
         let j = unpack_impl(junk.to_str().unwrap(), "", "", out.to_str().unwrap());
         assert!(j.contains("\"ok\":false"), "{j}");
 
-        let zpath = d.join("x.zip");
+        #[cfg(feature = "legacy")]
         {
-            let f = fs::File::create(&zpath).unwrap();
-            let mut zw = zip::ZipWriter::new(f);
-            let opt = zip::write::SimpleFileOptions::default();
-            zw.start_file("a.txt", opt).unwrap();
-            zw.write_all(b"x").unwrap();
-            zw.finish().unwrap();
+            let zpath = d.join("x.zip");
+            {
+                let f = fs::File::create(&zpath).unwrap();
+                let mut zw = zip::ZipWriter::new(f);
+                let opt = zip::write::SimpleFileOptions::default();
+                zw.start_file("a.txt", opt).unwrap();
+                zw.write_all(b"x").unwrap();
+                zw.finish().unwrap();
+            }
+            let j = inspect_impl(zpath.to_str().unwrap(), "");
+            assert!(j.contains("\"ok\":true") && j.contains("\"pakgate\":false"), "{j}");
+            assert_eq!(jstr_field(&j, "format"), "zip");
         }
-        let j = inspect_impl(zpath.to_str().unwrap(), "");
-        assert!(j.contains("\"ok\":true") && j.contains("\"pakgate\":false"), "{j}");
-        assert_eq!(jstr_field(&j, "format"), "zip");
 
         let j = inspect_impl(junk.to_str().unwrap(), "");
         assert!(j.contains("\"ok\":false"), "{j}");

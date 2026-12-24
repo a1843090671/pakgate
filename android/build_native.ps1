@@ -1,11 +1,13 @@
 ﻿# 交叉编译安卓原生内核 libpakgate_jni.so（需要 Android NDK + rustup target add aarch64-linux-android x86_64-linux-android）
-# 用法：powershell -ExecutionPolicy Bypass -File build_native.ps1 [-Ndk <NDK 目录>] [-Abis arm64-v8a,x86_64]
+# 用法：powershell -ExecutionPolicy Bypass -File build_native.ps1 [-Ndk <NDK 目录>] [-Abis arm64-v8a,x86_64] [-Legacy]
+# 默认构建 LZ4 专属版 .so（无旧格式引擎）；加 -Legacy 构建完整版 .so（含 zip/7z/rar/tar 等旧格式）
 # 产物：android/jni/libs/<abi>/libpakgate_jni.so
 
 param(
     [string]$Ndk = "",
     [string[]]$Abis = @("arm64-v8a", "armeabi-v7a"),
-    [string]$OutDir = ""
+    [string]$OutDir = "",
+    [switch]$Legacy
 )
 
 $ErrorActionPreference = "Stop"
@@ -49,7 +51,9 @@ foreach ($abi in $Abis) {
     Write-Host "==> 编译 $abi ($triple)"
     Push-Location (Join-Path $root "jni")
     try {
-        cargo build --release --target $triple
+        $cargoArgs = @("build", "--release", "--target", $triple)
+        if ($Legacy) { $cargoArgs += @("--features", "legacy") }
+        cargo @cargoArgs
         if ($LASTEXITCODE -ne 0) { throw "编译失败：$abi" }
     } finally {
         Pop-Location

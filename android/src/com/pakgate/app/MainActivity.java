@@ -607,7 +607,41 @@ public class MainActivity extends Activity {
         return new int[]{okN.get(), badN.get()};
     }
 
-    private String doNativeUnpack(String pkgName, String keyName, String password) throws Exception {
+    // 把选中的 content:// 还原成 /sdcard 上的真实路径（解到压缩包旁边用）；识别不了返回 null
+    private String resolveRealPath(Uri uri) {
+        if (uri == null) return null;
+        try {
+            String auth = uri.getAuthority() == null ? "" : uri.getAuthority();
+            if ("com.android.externalstorage.documents".equals(auth)) {
+                String docId = android.provider.DocumentsContract.getDocumentId(uri);
+                if (docId != null) {
+                    int c = docId.indexOf(':');
+                    if (c > 0 && "primary".equalsIgnoreCase(docId.substring(0, c))) {
+                        File f = new File(Environment.getExternalStorageDirectory(), docId.substring(c + 1));
+                        if (f.exists()) return f.getAbsolutePath();
+                    }
+                }
+            }
+        } catch (Throwable ignored) {
+        }
+        Cursor c2 = null;
+        try {
+            c2 = getContentResolver().query(uri, new String[]{"_data"}, null, null, null);
+            if (c2 != null && c2.moveToFirst() && !c2.isNull(0)) {
+                String p = c2.getString(0);
+                if (p != null && new File(p).exists()) return p;
+            }
+        } catch (Throwable ignored) {
+        } finally {
+            if (c2 != null) c2.close();
+        }
+        return null;
+    }
+
+    private String doNativeUnpack(String pkgName, String keyName, String password, boolean beside) throws Exception {
+        long tStart = System.currentTimeMillis();
+        long tP0 = 0;
+        long tP1 = 0;
         String pkgPath = stageInput(pkgName);
         if (pkgPath == null) {
             jobPhase = "idle";
@@ -622,42 +656,72 @@ public class MainActivity extends Activity {
             }
             keyPath = kp;
         }
-        // 开了「所有文件访问权限」就直写：原生内核直接解到「下载/pakgate」，不经过缓存和逐个文件写入
+        long tStage = System.currentTimeMillis() - tStart;
+        String srcUri = "";
+        Uri pkgUri = resolvePicked(pkgName);
+        if (pkgUri != null) srcUri = pkgUri.toString();
+        // 开了「所有文件访问权限」就直写：默认「下载/pakgate」；勾了「解到压缩包旁边」就写源文件所在目录
         boolean direct = directAllowed();
+        boolean directReq = direct;
+        String outMode = "cache";
         File outRoot = null;
         if (direct) {
-            outRoot = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "pakgate");
-            if (!outRoot.exists() && !outRoot.mkdirs()) {
-                direct = false;
-                outRoot = null;
+            if (beside) {
+                String real = resolveRealPath(pkgUri);
+                File parent = real == null ? null : new File(real).getParentFile();
+                if (parent != null && parent.isDirectory()) {
+                    outRoot = parent;
+                    outMode = "beside";
+                } else {
+                    outMode = "beside_fallback";
+                }
+            }
+            if (outRoot == null) {
+                File dl = new File(Environment.getExternalStoragePublicDirectory(Environment.DIRECTORY_DOWNLOADS), "pakgate");
+                if (dl.exists() || dl.mkdirs()) {
+                    outRoot = dl;
+                    if (!"beside_fallback".equals(outMode)) outMode = "download";
+                } else {
+                    direct = false;
+                    outRoot = null;
+                    outMode = "cache";
+                }
             }
         }
         if (outRoot == null) {
             outRoot = new File(getCacheDir(), "out");
             deleteTree(outRoot);
+            outMode = "cache";
             if (!outRoot.mkdirs()) {
                 jobPhase = "idle";
                 return "{\"ok\":false,\"error\":" + JSONObject.quote("缓存目录不可用") + "}";
             }
         }
         jobPhase = "unpack";
+        long tU0 = System.currentTimeMillis();
         String raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
                 outRoot.getAbsolutePath());
+        long tU1 = System.currentTimeMillis();
         JSONObject res = new JSONObject(raw);
         if (!res.optBoolean("ok", false) && direct) {
             // 直写失败（权限或存储异常）就退回缓存 + MediaStore
             direct = false;
+            outMode = "cache";
             outRoot = new File(getCacheDir(), "out");
             deleteTree(outRoot);
             if (outRoot.mkdirs()) {
                 raw = MainActivity.nativeUnpack(pkgPath, keyPath, password == null ? "" : password,
                         outRoot.getAbsolutePath());
+                tU1 = System.currentTimeMillis();
                 res = new JSONObject(raw);
             }
         }
+        boolean directUsed = direct;
+        boolean fallback = directReq && !direct;
         if (!res.optBoolean("ok", false)) {
             jobPhase = "idle";
             if (!direct) deleteTree(outRoot);
+            android.util.Log.i("pakgateDiag", "ERR " + raw + " directReq=" + directReq + " direct=" + direct);
             return raw;
         }
         String kind = res.optString("kind", "archive");
@@ -672,15 +736,42 @@ public class MainActivity extends Activity {
         done.put("dirs", res.optLong("dirs", 0));
         done.put("size", res.optLong("size", 0));
         done.put("elapsedMs", res.optLong("elapsedMs", 0));
+        for (String k : new String[]{"rmUs","coreUs","statUs","stCreateUs","stWriteUs","stSendUs","stFirstUs","stLastUs","stBig","flushWorkers","bigUs","decEndUs","selftestFiles","selftestMb","selftestMs","closeUs","za","workStats"}) {
+            if (res.has(k)) done.put(k, res.optLong(k, 0));
+        }
         if (direct) {
             done.put("direct", true);
             done.put("savedFiles", res.optLong("files", 0));
-            done.put("savedTo", "下载/pakgate/" + name + ("archive".equals(kind) ? "/" : ""));
+            String savedTo;
+            if ("beside".equals(outMode)) {
+                String base = outRoot.getAbsolutePath();
+                String sd = Environment.getExternalStorageDirectory().getAbsolutePath();
+                if (base.startsWith(sd)) {
+                    base = base.substring(sd.length());
+                    while (base.startsWith("/")) base = base.substring(1);
+                }
+                savedTo = base + "/" + name + ("archive".equals(kind) ? "/" : "");
+            } else {
+                savedTo = "下载/pakgate/" + name + ("archive".equals(kind) ? "/" : "");
+            }
+            done.put("savedTo", savedTo);
             deleteTree(new File(getCacheDir(), "in"));
             synchronized (pickLock) {
                 staged.clear();
             }
             jobPhase = "idle";
+            done.put("directReq", directReq);
+            done.put("directUsed", directUsed);
+            done.put("fallback", fallback);
+            done.put("stageMs", tStage);
+            done.put("unpackMs", tU1 - tU0);
+            done.put("publishMs", directUsed ? 0L : (tP1 - tP0));
+            done.put("outMode", outMode);
+            done.put("outDir", outRoot.getAbsolutePath());
+            done.put("srcUri", srcUri);
+            done.put("writeThreads", res.optInt("writeThreads", 0));
+            done.put("totalMs", System.currentTimeMillis() - tStart);
+            android.util.Log.i("pakgateDiag", done.toString());
             return done.toString();
         }
         if ("archive".equals(kind)) {
@@ -691,7 +782,9 @@ public class MainActivity extends Activity {
             pubDone.set(0);
             pubTotal.set(totalBytes);
             jobPhase = "publish";
+            tP0 = System.currentTimeMillis();
             int[] stat = publishTasks(tasks, pubDone);
+            tP1 = System.currentTimeMillis();
             done.put("savedFiles", stat[0]);
             done.put("savedTo", "下载/pakgate/" + name + "/");
             if (stat[0] == 0 && res.optLong("files", 0) > 0) {
@@ -699,6 +792,7 @@ public class MainActivity extends Activity {
                 done.put("ok", false);
                 done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
                 deleteTree(outRoot);
+                android.util.Log.i("pakgateDiag", done.toString());
                 return done.toString();
             }
             if (stat[1] > 0) {
@@ -709,12 +803,15 @@ public class MainActivity extends Activity {
             pubDone.set(0);
             pubTotal.set(file.length());
             jobPhase = "publish";
+            tP0 = System.currentTimeMillis();
             String uri = publishFile(file, name, Environment.DIRECTORY_DOWNLOADS + "/pakgate", pubDone);
+            tP1 = System.currentTimeMillis();
             if (uri.isEmpty()) {
                 jobPhase = "idle";
                 done.put("ok", false);
                 done.put("error", "解压成功，但写入「下载/pakgate」失败（存储空间不够？）");
                 deleteTree(outRoot);
+                android.util.Log.i("pakgateDiag", done.toString());
                 return done.toString();
             }
             done.put("uri", uri);
@@ -728,6 +825,18 @@ public class MainActivity extends Activity {
             staged.clear();
         }
         jobPhase = "idle";
+        done.put("directReq", directReq);
+        done.put("directUsed", directUsed);
+        done.put("fallback", fallback);
+        done.put("stageMs", tStage);
+        done.put("unpackMs", tU1 - tU0);
+        done.put("publishMs", directUsed ? 0L : (tP1 - tP0));
+        done.put("outMode", outMode);
+        done.put("outDir", outRoot == null ? "" : outRoot.getAbsolutePath());
+        done.put("srcUri", srcUri);
+        done.put("writeThreads", res.optInt("writeThreads", 0));
+        done.put("totalMs", System.currentTimeMillis() - tStart);
+        android.util.Log.i("pakgateDiag", done.toString());
         return done.toString();
     }
 
@@ -1189,7 +1298,7 @@ public class MainActivity extends Activity {
 
         // JS 发起解包：立刻返回，后台线程跑，完成后回调 window.__pgNativeResult(json)
         @JavascriptInterface
-        public void nativeUnpack(final String pkgName, final String keyName, final String password) {
+        public void nativeUnpack(final String pkgName, final String keyName, final String password, final boolean beside) {
             synchronized (resultLock) {
                 pendingResult = "";
             }
@@ -1200,7 +1309,7 @@ public class MainActivity extends Activity {
             new Thread(() -> {
                 String json;
                 try {
-                    json = doNativeUnpack(pkgName, keyName, password);
+                    json = doNativeUnpack(pkgName, keyName, password, beside);
                 } catch (Throwable t) {
                     jobPhase = "idle";
                     json = "{\"ok\":false,\"error\":" + JSONObject.quote("解包出错：" + t) + "}";

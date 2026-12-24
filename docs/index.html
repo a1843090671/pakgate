@@ -191,6 +191,11 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
         </div>
       </div>
 
+      <div class="field" id="besideField" hidden>
+        <label for="unpackBeside">解到压缩包旁边<span class="hint">实验：写在源文件所在文件夹（需「所有文件访问权限」）</span></label>
+        <input type="checkbox" id="unpackBeside">
+      </div>
+
       <div class="btn-row">
         <button class="btn" id="unpackBtn" type="button">开始解包</button>
       </div>
@@ -297,7 +302,7 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
     <summary>它能解什么、不能解什么</summary>
     <div class="body">
       <p><b>能解</b>：pakgate v4 的包——双击即开的 <code>.exe</code>、放大包拆出来的 <code>.negdata</code>、上锁的 <code>.engine</code> + <code>.neg</code> 钥匙。压缩方式支持不压缩、LZ4 帧、极速 LZ4 分块、zstd 分块。</p>
-      <p><b>通用压缩包</b>：安卓 App 内置原生内核，还能解 <code>zip</code>、<code>7z</code>、<code>rar</code>、<code>tar</code>、<code>tar.gz / bz2 / xz / zst / lz4</code>，以及单文件的 <code>gz / bz2 / xz / zst / lz4</code>；有密码的填上密码即可。网页版只解 pakgate 包。</p>
+      <p><b>通用压缩包</b>：安卓 App <b>完整版</b>内置原生内核，还能解 <code>zip</code>、<code>7z</code>、<code>rar</code>、<code>tar</code>、<code>tar.gz / bz2 / xz / zst / lz4</code>，以及单文件的 <code>gz / bz2 / xz / zst / lz4</code>；有密码的填上密码即可（<b>LZ4 专属版</b>不含旧格式引擎，只解 pakgate 自家包）。网页版只解 pakgate 包。</p>
       <p><b>不能解</b>：分卷压缩包；上锁的 pakgate 包如果两个文件只选了一个也不行——<code>.engine</code> 和 <code>.neg</code> 都要有。</p>
       <p><b>体积</b>：网页版解包全程在内存里进行，建议 <b>1.5GB 以内</b>；安卓 App 走原生内核，需要预留约「压缩包 + 解压结果」的临时空间，解完自动清理。</p>
       <p><b>输出</b>：安卓 App 直接把结果写到「下载/pakgate/」下的文件夹（单文件包直接是那个文件）；网页版则输出一个 <code>.zip</code>（不压缩，只打包结构）。</p>
@@ -306,7 +311,8 @@ footer a{color:var(--brand-deep);text-decoration:none;font-weight:600}
 
   <footer>
     打包酱 pakgate · 开源在 <a href="https://github.com/a1843090671/pakgate" target="_blank" rel="noopener">GitHub</a><br>
-    <span id="apkLine">安卓手机：<a href="pakgate-android-full-0.1.9.apk">下载 APK（解包 + 打包）</a><br></span>
+    <span id="apkLine">安卓手机：<a href="pakgate-android-full-0.1.26.apk">下载 APK · 完整版（兼容 zip / 7z / rar 等旧格式，0.1.26）</a><br>
+    <a href="pakgate-android-lz4-0.1.25.apk">下载 APK · LZ4 专属版（只支持 pakgate LZ4 包，体积约一半，0.1.25）</a><br></span>
     页面本身没有后端，断网也能用。
   </footer>
 </div>
@@ -1654,6 +1660,8 @@ const PG = (() => {
     keyInput: $("keyInput"),
     keyName: $("keyName"),
     pwField: $("pwField"),
+    besideField: $("besideField"),
+    unpackBeside: $("unpackBeside"),
     pw: $("pwInput"),
     pwbookToggle: $("pwbookToggle"),
     pwbookPanel: $("pwbookPanel"),
@@ -2264,7 +2272,8 @@ const PG = (() => {
     }, 120);
 
     try {
-      window.PGAndroid.nativeUnpack(pkgName, keyName, pw);
+      const beside = !!(el.unpackBeside && el.unpackBeside.checked);
+      window.PGAndroid.nativeUnpack(pkgName, keyName, pw, beside);
     } catch (e) {
       finish(JSON.stringify({ ok: false, error: "调用原生解包失败：" + (e.message || e) }));
     }
@@ -2288,6 +2297,11 @@ const PG = (() => {
     el.doneTip.className = "status ok";
     let tip = "已存到「" + (j.savedTo || "下载/pakgate") + "」。去文件管理器找，或者用其它 App 打开。";
     if (j.warn) tip += " " + j.warn;
+    if (j.directUsed !== undefined || j.directReq !== undefined) {
+      tip += " 〔诊断：直写请求=" + (j.directReq ? "是" : "否") +
+        " 实际=" + (j.directUsed ? "直写" : (j.fallback ? "直写失败→已回退" : "缓存+发布")) +
+        " stage=" + (j.stageMs || 0) + "ms 解压=" + (j.unpackMs || 0) + "ms 发布=" + (j.publishMs || 0) + "ms 输出=" + (j.outMode || "?") + " 写线程=" + (j.writeThreads || "?") + "〕";
+    }
     el.doneTip.textContent = tip;
     el.doneCard.scrollIntoView({ behavior: "smooth", block: "nearest" });
   }
@@ -2907,6 +2921,7 @@ const PG = (() => {
   }
   window.__pgDirectChanged = () => refreshDirectRow();
   refreshDirectRow();
+  if (el.besideField) el.besideField.hidden = !nativeReady();
   loadPwbook();
   if (packSupported()) {
     el.tabs.hidden = false;

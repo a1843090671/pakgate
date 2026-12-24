@@ -1,6 +1,6 @@
 [package]
 name = "pakgate"
-version = "0.1.5"
+version = "0.1.6"
 edition = "2021"
 description = "解压优先的打包工具：单文件双击还原，另有 1KB 钥匙的门（娱乐向，非压缩竞赛）"
 
@@ -19,30 +19,32 @@ path = "src/bin/opener.rs"
 required-features = ["gui"]
 
 [features]
-default = ["gui"]
+default = ["gui", "legacy"]
 # 桌面界面（eframe/rfd）；安卓 JNI 版只要核心，关掉它就不拉 GUI 依赖
-gui = ["dep:eframe", "dep:rfd"]
+gui = ["dep:eframe", "dep:rfd", "legacy"]
+# 旧格式引擎（zip/7z/rar/tar 家族/单文件流/zstd 分块）；安卓 LZ4 专属版关掉它
+legacy = ["dep:zip", "dep:flate2", "dep:sevenz-turbo", "dep:unrar", "dep:tar", "dep:bzip2", "dep:lzma-rs", "dep:zstd"]
 
 [dependencies]
 aes = "0.8"
 blake3 = { version = "1", features = ["rayon"] }
-bzip2 = "0.4"
+bzip2 = { version = "0.4", optional = true }
 clap = { version = "4", features = ["derive"] }
 ctr = "0.9"
 eframe = { version = "0.29", optional = true }
-flate2 = "1"
+flate2 = { version = "1", features = ["zlib-rs"], optional = true }
 getrandom = "0.2"
 lz4_flex = "0.11"
-lzma-rs = "0.3"
+lzma-rs = { version = "0.3", optional = true }
 pbkdf2 = "0.12"
 rayon = "1"
 rfd = { version = "0.15", optional = true }
-sevenz-rust = { version = "0.6", features = ["aes256"] }
+sevenz-turbo = { version = "0.31", default-features = false, features = ["aes256", "native-crypto", "bzip2", "compress", "ppmd", "util"], optional = true }
 sha2 = "0.10"
-tar = "0.4"
-unrar = { version = "0.5.8", default-features = false }
-zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"] }
-zstd = "0.13"
+tar = { version = "0.4", optional = true }
+unrar = { version = "0.5.8", default-features = false, optional = true }
+zip = { version = "2", default-features = false, features = ["deflate", "aes-crypto"], optional = true }
+zstd = { version = "0.13", optional = true }
 
 [profile.release]
 opt-level = 3
