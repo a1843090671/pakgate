@@ -2,6 +2,7 @@ use std::fs::{self, File, OpenOptions};
 use std::collections::HashSet;
 use std::io::{self, BufWriter, Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Instant;
 
 use lz4_flex::frame::FrameDecoder;
@@ -28,6 +29,153 @@ pub const MAX_SFX_SELF: u64 = 1500 * 1024 * 1024;
 
 /// 拆分模式的数据文件后缀
 pub const DATA_SUFFIX: &str = "negdata";
+
+/// 单次解包允许写入的条目数上限：防「极小文件海量刷屏」型压缩炸弹。
+pub const LIMIT_ENTRIES: u64 = 200_000;
+/// 写盘时给系统留的余量，别把盘写到一个字节不剩。
+const DISK_RESERVE: u64 = 64 * 1024 * 1024;
+
+static WRITTEN_BYTES: AtomicU64 = AtomicU64::new(0);
+static WRITTEN_ENTRIES: AtomicU64 = AtomicU64::new(0);
+static BYTE_LIMIT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// 查询目录所在磁盘的可用字节数；非 Windows 拿不到就返回 None（不设字节上限）。
+#[cfg(windows)]
+fn disk_free(dir: &Path) -> Option<u64> {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetDiskFreeSpaceExW(
+            lpdirectoryname: *const u16,
+            lpfreebytesavailabletocaller: *mut u64,
+            lptotalnumberofbytes: *mut u64,
+            lptotalnumberoffreebytes: *mut u64,
+        ) -> i32;
+    }
+    let wide: Vec<u16> = dir
+        .as_os_str()
+        .encode_wide()
+        .chain(std::iter::once(0))
+        .collect();
+    let mut free = 0u64;
+    let ok = unsafe {
+        GetDiskFreeSpaceExW(
+            wide.as_ptr(),
+            &mut free,
+            std::ptr::null_mut(),
+            std::ptr::null_mut(),
+        )
+    };
+    if ok != 0 { Some(free) } else { None }
+}
+
+#[cfg(not(windows))]
+fn disk_free(dir: &Path) -> Option<u64> {
+    let _ = dir;
+    None
+}
+
+/// 从输出位置往上找最近的已存在目录，取所在磁盘的可用空间（减一点余量）当字节预算。
+fn free_space_for(out: &Path) -> u64 {
+    let abs;
+    let mut p = if out.is_absolute() {
+        out
+    } else {
+        abs = std::env::current_dir()
+            .map(|d| d.join(out))
+            .unwrap_or_else(|_| out.to_path_buf());
+        &abs
+    };
+    loop {
+        if p.is_dir() {
+            if let Some(free) = disk_free(p) {
+                return free.saturating_sub(DISK_RESERVE);
+            }
+            break;
+        }
+        match p.parent() {
+            Some(parent) => p = parent,
+            None => break,
+        }
+    }
+    u64::MAX
+}
+
+/// 每次解包开始前清零预算，并按目标磁盘的剩余空间定字节上限。
+fn budget_reset(out: &Path) {
+    WRITTEN_BYTES.store(0, Ordering::Relaxed);
+    WRITTEN_ENTRIES.store(0, Ordering::Relaxed);
+    BYTE_LIMIT.store(free_space_for(out), Ordering::Relaxed);
+}
+
+fn limit_message() -> String {
+    format!(
+        "包异常：解压条目数超过上限（{} 万个），疑似压缩炸弹，已中止",
+        LIMIT_ENTRIES / 10_000
+    )
+}
+
+fn space_message() -> String {
+    let gib = BYTE_LIMIT.load(Ordering::Relaxed) >> 30;
+    format!("磁盘空间不足：解压内容超过可用空间（{gib} GiB），已中止并清理")
+}
+
+/// 记一笔写出的字节数；返回 false 表示已超过可用空间。
+fn budget_bytes(n: u64) -> bool {
+    let prev = WRITTEN_BYTES.fetch_add(n, Ordering::Relaxed);
+    prev.saturating_add(n) <= BYTE_LIMIT.load(Ordering::Relaxed)
+}
+
+/// 记一个条目；返回 false 表示条目数已超限。
+fn budget_entry() -> bool {
+    let prev = WRITTEN_ENTRIES.fetch_add(1, Ordering::Relaxed);
+    prev.saturating_add(1) <= LIMIT_ENTRIES
+}
+
+/// 供 legacy_extra 用的 io::Result 版本。
+pub(crate) fn budget_bytes_io(n: u64) -> io::Result<()> {
+    if budget_bytes(n) {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::Other, space_message()))
+    }
+}
+
+/// 供 legacy_extra 用的 io::Result 版本。
+pub(crate) fn budget_entry_io() -> io::Result<()> {
+    if budget_entry() {
+        Ok(())
+    } else {
+        Err(io::Error::new(io::ErrorKind::Other, limit_message()))
+    }
+}
+
+/// 兜底校验：树里实际落盘的大小/条目数超限就报错（给无法逐块计数的格式用）。
+fn check_tree_budget(root: &Path) -> NegResult<()> {
+    fn walk(dir: &Path, bytes: &mut u64, entries: &mut u64) {
+        if let Ok(rd) = fs::read_dir(dir) {
+            for e in rd.flatten() {
+                *entries += 1;
+                let p = e.path();
+                if p.is_dir() {
+                    walk(&p, bytes, entries);
+                } else if let Ok(m) = e.metadata() {
+                    *bytes = bytes.saturating_add(m.len());
+                }
+            }
+        }
+    }
+    let mut bytes = 0u64;
+    let mut entries = 0u64;
+    walk(root, &mut bytes, &mut entries);
+    if entries > LIMIT_ENTRIES {
+        return Err(NegError::Io(limit_message()));
+    }
+    if bytes > BYTE_LIMIT.load(Ordering::Relaxed) {
+        return Err(NegError::Io(space_message()));
+    }
+    Ok(())
+}
 
 pub struct Entry {
     /// 归档里的名字（相对路径），统一用 / 分隔
@@ -76,6 +224,7 @@ fn copy_big<R: Read, W: Write>(input: &mut R, output: &mut W) -> io::Result<u64>
         if n == 0 {
             return Ok(total);
         }
+        budget_bytes_io(n as u64)?;
         output.write_all(&buf[..n])?;
         total += n as u64;
     }
@@ -1046,6 +1195,7 @@ pub fn unpack(
     password: Option<&str>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<UnpackInfo> {
+    budget_reset(out);
     // 门没锁就不用钥匙，直接解
     if let Some(info) = sfx_info(engine) {
         if !info.locked {
@@ -1167,6 +1317,7 @@ pub fn unpack_plain(
     password: Option<&str>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<UnpackInfo> {
+    budget_reset(out);
     let info = match sfx_info(engine) {
         Some(i) if !i.locked => i,
         _ => return Err(NegError::NoEngine),
@@ -1599,6 +1750,7 @@ pub fn unpack_legacy(
     password: Option<&str>,
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<UnpackInfo> {
+    budget_reset(out);
     // 先看扩展名，再看文件头：改过名的包也能解
     let kind = legacy_kind(src)
         .or_else(|| sniff_legacy(src))
@@ -1640,12 +1792,19 @@ fn unpack_legacy_as(
     };
 
     match result {
-        Ok((files, dirs)) => Ok(UnpackInfo {
-            out: out.to_path_buf(),
-            files,
-            dirs,
-            is_dir: true,
-        }),
+        Ok((files, dirs)) => {
+            // 兜底：树里实际落盘超限（格式自己没逐块计数时）也按失败处理并清理
+            if let Err(e) = check_tree_budget(out) {
+                let _ = fs::remove_dir_all(out);
+                return Err(e);
+            }
+            Ok(UnpackInfo {
+                out: out.to_path_buf(),
+                files,
+                dirs,
+                is_dir: true,
+            })
+        }
         Err(e) => {
             let _ = fs::remove_dir_all(out);
             Err(e)
@@ -2138,6 +2297,15 @@ fn unpack_zip(
                         break;
                     }
                     let (idx, target) = &tasks[i];
+                    // 条目数预算：压缩炸弹常有成百上千万个极小条目
+                    if !budget_entry() {
+                        let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                        if g.is_none() {
+                            *g = Some(NegError::Io(limit_message()));
+                        }
+                        stop.store(true, Ordering::Relaxed);
+                        break;
+                    }
                     let mut entry = match &pw {
                         Some(pw) => match archive.by_index_decrypt(*idx, pw.as_bytes()) {
                             Ok(e) => e,
@@ -2192,6 +2360,14 @@ fn unpack_zip(
                         if n == 0 {
                             break;
                         }
+                        if !budget_bytes(n as u64) {
+                            let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
+                            if g.is_none() {
+                                *g = Some(NegError::Io(space_message()));
+                            }
+                            stop.store(true, Ordering::Relaxed);
+                            break;
+                        }
                         if let Err(e) = fout.write_all(&buf[..n]) {
                             let mut g = err_slot.lock().unwrap_or_else(|p| p.into_inner());
                             if g.is_none() {
@@ -2238,13 +2414,23 @@ fn unpack_7z(
     progress: &mut dyn FnMut(u64, u64),
 ) -> NegResult<(u64, u64)> {
     progress(0, 1);
+    // 7z 自带解压预算：声明输出超过上限会在解码前被拒绝，条目数同理
+    let mut limits = sevenz_turbo::ArchiveLimits::default();
+    limits.max_unpack_bytes = BYTE_LIMIT.load(Ordering::Relaxed);
+    limits.max_entries = LIMIT_ENTRIES;
+    limits.reject_unsafe_paths = true;
     match password {
         Some(pw) => {
-            sevenz_turbo::decompress_file_with_password(src, out, pw.into())
-                .map_err(|e| NegError::Io(format!("解压 7z 失败（密码不对？）：{e}")))?;
+            sevenz_turbo::decompress_file_with_password_and_limits(
+                src,
+                out,
+                sevenz_turbo::Password::new(pw),
+                limits,
+            )
+            .map_err(|e| NegError::Io(format!("解压 7z 失败（密码不对？）：{e}")))?;
         }
         None => {
-            sevenz_turbo::decompress_file(src, out)
+            sevenz_turbo::decompress_file_with_limits(src, out, limits)
                 .map_err(|e| NegError::Io(format!("解压 7z 失败（可能需要密码）：{e}")))?;
         }
     }
@@ -2335,6 +2521,14 @@ fn unpack_rar(
                 .map_err(|e| NegError::Io(format!("跳过 rar 条目失败：{e}")))?;
             continue;
         };
+
+        // 预算：条目数防炸弹；字节数防写爆磁盘（上限=目标盘剩余空间）
+        if !budget_entry() {
+            return Err(NegError::Io(limit_message()));
+        }
+        if !budget_bytes(size) {
+            return Err(NegError::Io(space_message()));
+        }
 
         archive = header
             .extract_to(&target)

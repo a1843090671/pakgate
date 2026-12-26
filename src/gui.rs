@@ -1,4 +1,4 @@
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::mpsc::{self, Receiver};
 
 use eframe::egui::{self, Color32, RichText, Vec2};
@@ -6,15 +6,45 @@ use eframe::egui::{self, Color32, RichText, Vec2};
 use crate::error::NegError;
 use crate::ops;
 
-const BG: Color32 = Color32::from_rgb(20, 20, 20);
-const CARD: Color32 = Color32::from_rgb(28, 28, 28);
-const CARD_HOT: Color32 = Color32::from_rgb(22, 42, 32);
-const LINE: Color32 = Color32::from_rgb(58, 58, 58);
-const ACCENT: Color32 = Color32::from_rgb(15, 220, 120);
-const ON_ACCENT: Color32 = Color32::from_rgb(0, 48, 26);
-const TEXT: Color32 = Color32::from_rgb(232, 232, 232);
-const MUTED: Color32 = Color32::from_rgb(140, 140, 140);
-const DANGER: Color32 = Color32::from_rgb(255, 96, 96);
+// 语义 Token：颜色 / 字号 / 间距 / 圆角（0.1.6 GUI 审美改造）
+// 保留「打包酱」品牌绿与深色底；绿色只给主操作与关键状态，危险色只给错误。
+const BG: Color32 = Color32::from_rgb(19, 21, 22);          // #131516
+const SURFACE: Color32 = Color32::from_rgb(27, 30, 31);     // #1b1e1f
+const SURFACE_RAISED: Color32 = Color32::from_rgb(34, 38, 39); // #222627
+const SURFACE_HOT: Color32 = Color32::from_rgb(20, 41, 31); // #14291f
+const FIELD_BG: Color32 = Color32::from_rgb(17, 19, 20);    // #111314
+const BORDER: Color32 = Color32::from_rgb(50, 55, 56);      // #323738
+const BORDER_STRONG: Color32 = Color32::from_rgb(71, 80, 78); // #47504e
+const TEXT: Color32 = Color32::from_rgb(236, 239, 237);     // #ecefed
+const MUTED: Color32 = Color32::from_rgb(169, 180, 174);    // #a9b4ae
+const ACCENT: Color32 = Color32::from_rgb(15, 220, 120);    // #0fdc78 品牌绿
+const ACCENT_HOVER: Color32 = Color32::from_rgb(46, 230, 143); // #2ee68f
+const ACCENT_PRESSED: Color32 = Color32::from_rgb(11, 194, 104); // #0bc268
+const ACCENT_SOFT: Color32 = Color32::from_rgb(18, 58, 40); // #123a28
+const ON_ACCENT: Color32 = Color32::from_rgb(0, 48, 26);    // #00301a
+const DISABLED_TEXT: Color32 = Color32::from_rgb(141, 153, 147); // #8d9993
+const DANGER: Color32 = Color32::from_rgb(255, 123, 123);   // #ff7b7b
+const DANGER_BG: Color32 = Color32::from_rgb(58, 29, 29);   // #3a1d1d
+const SUCCESS_BG: Color32 = Color32::from_rgb(18, 46, 32);  // #122e20
+const FOCUS_RING: Color32 = Color32::from_rgb(122, 240, 184); // #7af0b8
+
+// 字号阶梯（egui 像素≈逻辑点）
+const F_TITLE: f32 = 24.0;
+const F_HERO: f32 = 30.0;
+const F_SECTION: f32 = 16.0;
+const F_LEAD: f32 = 15.0;
+const F_BODY: f32 = 13.0;
+const F_CAPTION: f32 = 12.0;
+
+// 间距节奏：4 / 8 倍数
+const S4: f32 = 4.0;
+const S8: f32 = 8.0;
+const S12: f32 = 12.0;
+const S16: f32 = 16.0;
+const S20: f32 = 20.0;
+
+const RADIUS: f32 = 10.0;
+const RADIUS_SM: f32 = 8.0;
 
 /// 窗口/任务栏图标：assets/icon64.rgba（64x64 原始 RGBA，由 make_icon 生成）
 const ICON_RGBA: &[u8] = include_bytes!("../assets/icon64.rgba");
@@ -43,6 +73,8 @@ enum Door {
 struct Prefs {
     door: Door,
     lang: Lang,
+    /// 解压成功后是否删除原文件（默认关，勾过就记住）
+    delete_src: bool,
 }
 
 fn settings_path() -> PathBuf {
@@ -57,6 +89,7 @@ impl Prefs {
         let mut prefs = Self {
             door: Door::Double,
             lang: Lang::Zh,
+            delete_src: false,
         };
         let Ok(text) = std::fs::read_to_string(settings_path()) else {
             return prefs;
@@ -70,6 +103,8 @@ impl Prefs {
                 ("door", "double") => prefs.door = Door::Double,
                 ("lang", "en") => prefs.lang = Lang::En,
                 ("lang", "zh") => prefs.lang = Lang::Zh,
+                ("delete_src", "1") => prefs.delete_src = true,
+                ("delete_src", "0") => prefs.delete_src = false,
                 _ => {}
             }
         }
@@ -87,7 +122,8 @@ impl Prefs {
             "double"
         };
         let lang = if self.lang == Lang::En { "en" } else { "zh" };
-        let _ = std::fs::write(path, format!("door={door}\nlang={lang}\n"));
+        let del = if self.delete_src { "1" } else { "0" };
+        let _ = std::fs::write(path, format!("door={door}\nlang={lang}\ndelete_src={del}\n"));
     }
 }
 
@@ -159,6 +195,8 @@ pub struct App {
     topmost_released: bool,
     /// 解完之后继续往里解（俄罗斯套娃）
     auto_deep: bool,
+    /// 解压成功后删除原文件（默认关，每次启动不记住）
+    delete_src: bool,
     /// 等密码时给后台线程回话的口子
     ask_reply: Option<std::sync::mpsc::Sender<Option<String>>>,
     pending_ask: Option<AskState>,
@@ -246,48 +284,196 @@ fn setup_fonts(ctx: &egui::Context) {
     ctx.set_fonts(fonts);
 }
 
-/// 勾选项标题的配色：能用且已勾上给绿色，用不了给灰色，其余保持正常。
+/// 勾选项标题的配色：能用且已勾上给绿色，用不了给禁用色，其余保持正常。
 fn opt_text(text: &str, on: bool, usable: bool) -> RichText {
     let color = if !usable {
-        MUTED
+        DISABLED_TEXT
     } else if on {
         ACCENT
     } else {
         TEXT
     };
-    RichText::new(text).size(12.0).color(color)
+    RichText::new(text).size(F_BODY).color(color)
 }
 
-fn setup_theme(ctx: &egui::Context) {    let mut visuals = egui::Visuals::dark();
+/// 解完删原文件：包本体 + 拆分自解压的启动器 + 钥匙，直接删、不进回收站。
+/// 返回删掉的文件数；有删不掉的就带上原因。
+fn remove_sources(engine: &Path, key: Option<&Path>) -> Result<usize, String> {
+    let mut targets: Vec<PathBuf> = vec![engine.to_path_buf()];
+    // 拆分自解压：数据在 .negdata，启动器是同名 .exe
+    let is_data = engine
+        .extension()
+        .and_then(|e| e.to_str())
+        .is_some_and(|e| e.eq_ignore_ascii_case(ops::DATA_SUFFIX));
+    if is_data {
+        let launcher = engine.with_extension("exe");
+        if launcher.is_file() {
+            targets.push(launcher);
+        }
+    }
+    if let Some(k) = key {
+        if !targets.iter().any(|t| t == k) {
+            targets.push(k.to_path_buf());
+        }
+    }
+    let mut failed: Vec<String> = Vec::new();
+    for t in &targets {
+        if let Err(e) = std::fs::remove_file(t) {
+            failed.push(format!("{}（{e}）", t.display()));
+        }
+    }
+    if failed.is_empty() {
+        Ok(targets.len())
+    } else {
+        Err(failed.join("；"))
+    }
+}
+
+fn setup_theme(ctx: &egui::Context) {
+    // 锁定深色主题：系统亮色下不让 egui 切到 light style（否则 TextEdit 会变白底）
+    ctx.set_theme(egui::Theme::Dark);
+    let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BG;
     visuals.window_fill = BG;
-    visuals.extreme_bg_color = CARD;
+    visuals.extreme_bg_color = FIELD_BG;
+    visuals.faint_bg_color = SURFACE;
     visuals.override_text_color = Some(TEXT);
-    visuals.selection.bg_fill = Color32::from_rgba_unmultiplied(15, 220, 120, 90);
+    visuals.hyperlink_color = ACCENT;
+    visuals.warn_fg_color = MUTED;
+    visuals.error_fg_color = DANGER;
+    visuals.selection.bg_fill = ACCENT_SOFT;
+    visuals.selection.stroke = egui::Stroke::new(1.0_f32, ACCENT);
 
-    let rounding = egui::Rounding::same(6.0);
+    let rounding = egui::Rounding::same(RADIUS_SM);
     visuals.widgets.noninteractive.rounding = rounding;
     visuals.widgets.inactive.rounding = rounding;
     visuals.widgets.hovered.rounding = rounding;
     visuals.widgets.active.rounding = rounding;
-    visuals.widgets.inactive.weak_bg_fill = CARD;
-    visuals.widgets.hovered.weak_bg_fill = Color32::from_rgb(40, 40, 40);
-    visuals.widgets.active.weak_bg_fill = ACCENT;
+    visuals.widgets.open.rounding = rounding;
+
+    visuals.widgets.noninteractive.bg_fill = SURFACE;
+    visuals.widgets.noninteractive.weak_bg_fill = SURFACE;
+    visuals.widgets.noninteractive.fg_stroke = egui::Stroke::new(1.0_f32, MUTED);
+    visuals.widgets.inactive.bg_fill = SURFACE;
+    visuals.widgets.inactive.weak_bg_fill = SURFACE;
+    visuals.widgets.inactive.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.inactive.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.hovered.bg_fill = SURFACE_RAISED;
+    visuals.widgets.hovered.weak_bg_fill = SURFACE_RAISED;
+    visuals.widgets.hovered.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.hovered.bg_stroke = egui::Stroke::new(1.0_f32, BORDER_STRONG);
+    visuals.widgets.active.bg_fill = SURFACE_HOT;
+    visuals.widgets.active.weak_bg_fill = SURFACE_HOT;
+    visuals.widgets.active.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
+    visuals.widgets.active.bg_stroke = egui::Stroke::new(1.0_f32, ACCENT);
+    visuals.widgets.open.bg_fill = SURFACE_RAISED;
+    visuals.widgets.open.fg_stroke = egui::Stroke::new(1.0_f32, TEXT);
 
     ctx.set_visuals(visuals);
 }
 
-/// 单开门标题旁的小箭头：点一下翻到另一面
-fn arrow_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
+/// 键盘焦点环：Tab / 方向键到达控件时给 2px 高对比绿环，不被自定义描边盖住。
+fn focus_ring(ui: &egui::Ui, resp: &egui::Response) {
+    if resp.has_focus() {
+        ui.painter().rect_stroke(
+            resp.rect.expand(2.0),
+            egui::Rounding::same(RADIUS),
+            egui::Stroke::new(2.0_f32, FOCUS_RING),
+        );
+    }
+}
+
+/// 幽灵按钮：用于「选择文件」「F5 重置」等低频操作，无框但不失命中区与焦点态。
+fn ghost_button(
+    ui: &mut egui::Ui,
+    text: &str,
+    min_height: f32,
+    tip: &str,
+) -> egui::Response {
+    // 不设 .fill()，让 egui 的 inactive/hovered/active weak_bg_fill 自动生效
     let resp = ui.add(
-        egui::Button::new(RichText::new(glyph).size(15.0).color(MUTED))
-            .fill(CARD)
-            .stroke(egui::Stroke::new(1.0_f32, LINE))
-            .min_size(Vec2::new(22.0, 22.0)),
+        egui::Button::new(RichText::new(text).size(F_CAPTION).color(MUTED))
+            .stroke(egui::Stroke::new(1.0_f32, egui::Color32::TRANSPARENT))
+            .min_size(Vec2::new(0.0, min_height)),
     );
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    focus_ring(ui, &resp);
+    resp.on_hover_text(tip)
+}
+
+/// 虚线矩形：拖放区未激活时比实线更克制，拖入时换成 2px 品牌绿实线。
+fn dashed_rect(
+    painter: &egui::Painter,
+    rect: egui::Rect,
+    color: Color32,
+    width: f32,
+    dash: f32,
+) {
+    let gap = dash * 0.65;
+    let edges = [
+        (rect.min, egui::pos2(rect.max.x, rect.min.y)),
+        (egui::pos2(rect.max.x, rect.min.y), rect.max),
+        (rect.max, egui::pos2(rect.min.x, rect.max.y)),
+        (egui::pos2(rect.min.x, rect.max.y), rect.min),
+    ];
+    for (a, b) in edges {
+        let len = (b - a).length();
+        if len <= 0.0 {
+            continue;
+        }
+        let dir = (b - a) / len;
+        let mut t = 0.0;
+        while t < len {
+            let end = (t + dash).min(len);
+            painter.line_segment(
+                [a + dir * t, a + dir * end],
+                egui::Stroke::new(width, color),
+            );
+            t += dash + gap;
+        }
+    }
+}
+
+/// 统一暗色输入框：避免 egui 默认白底刺眼，并给足 28pt 命中高度与焦点环。
+fn field_edit(ui: &mut egui::Ui, text: &mut String, hint: &str, password: bool) -> egui::Response {
+    field_edit_tinted(ui, text, hint, password, None)
+}
+
+/// 同上，但可以指定提示文字颜色（只在“生效”时传 ACCENT）。
+fn field_edit_tinted(
+    ui: &mut egui::Ui,
+    text: &mut String,
+    hint: &str,
+    password: bool,
+    hint_color: Option<Color32>,
+) -> egui::Response {
+    let mut edit = egui::TextEdit::singleline(text)
+        .password(password)
+        .frame(true)
+        .desired_width(f32::INFINITY)
+        .min_size(Vec2::new(0.0, 28.0));
+    edit = match hint_color {
+        Some(c) => edit.hint_text(RichText::new(hint).color(c)),
+        None => edit.hint_text(hint),
+    };
+    let resp = ui.add(edit);
+    focus_ring(ui, &resp);
+    resp
+}
+
+/// 单开门标题旁的小箭头：点一下翻到另一面；28pt 命中区。
+fn arrow_button(ui: &mut egui::Ui, glyph: &str, tip: &str) -> bool {
+    let resp = ui.add(
+        egui::Button::new(RichText::new(glyph).size(F_LEAD).color(MUTED))
+            .stroke(egui::Stroke::new(1.0_f32, BORDER))
+            .min_size(Vec2::new(28.0, 28.0)),
+    );
+    if resp.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    focus_ring(ui, &resp);
     resp.on_hover_text(tip).clicked()
 }
 
@@ -315,26 +501,31 @@ fn format_elapsed(d: std::time::Duration, en: bool) -> String {
     }
 }
 
-/// 顶部的小切换按钮：选中的绿字绿框，没选的是灰字
+/// 顶部小切换按钮：选中态淡绿底+品牌绿字，未选中正常文字色（不再灰字），28pt 高。
 fn seg_button(ui: &mut egui::Ui, text: &str, selected: bool) -> bool {
     let (fill, color, stroke) = if selected {
         (
-            Color32::from_rgb(18, 46, 32),
+            ACCENT_SOFT,
             ACCENT,
             egui::Stroke::new(1.0_f32, ACCENT),
         )
     } else {
-        (CARD, MUTED, egui::Stroke::new(1.0_f32, LINE))
+        (SURFACE, TEXT, egui::Stroke::new(1.0_f32, BORDER))
     };
-    let resp = ui.add(
-        egui::Button::new(RichText::new(text).size(12.0).color(color))
-            .fill(fill)
-            .stroke(stroke)
-            .min_size(Vec2::new(0.0, 24.0)),
-    );
+    let resp = ui
+        .scope(|ui| {
+            ui.visuals_mut().widgets.inactive.weak_bg_fill = fill;
+            ui.add(
+                egui::Button::new(RichText::new(text).size(F_CAPTION).color(color))
+                    .stroke(stroke)
+                    .min_size(Vec2::new(0.0, 28.0)),
+            )
+        })
+        .inner;
     if resp.hovered() {
         ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
     }
+    focus_ring(ui, &resp);
     resp.clicked()
 }
 
@@ -435,6 +626,7 @@ impl App {
             rx: None,
             topmost_released: false,
             auto_deep: true,
+            delete_src: prefs.delete_src,
             ask_reply: None,
             pending_ask: None,
             pwbook_text: {
@@ -687,6 +879,7 @@ impl App {
         };
         let pack_password = password.clone();
         let auto_deep = self.auto_deep;
+        let delete_src = which == Mode::Unpack && self.delete_src;
         let book = Self::book_list(&self.pwbook_text);
 
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -951,6 +1144,31 @@ impl App {
                                 deep_note
                             )
                         };
+                        // 勾了「解压成功后删除原文件」：解完才删，失败不动原文件
+                        let text = if delete_src {
+                            match remove_sources(&engine, key.as_deref()) {
+                                Ok(n) => format!(
+                                    "{text}{}",
+                                    tfmt!(
+                                        en,
+                                        "\n原文件已删除（{} 个）",
+                                        "\ndeleted {} source file(s)",
+                                        n
+                                    )
+                                ),
+                                Err(why) => format!(
+                                    "{text}{}",
+                                    tfmt!(
+                                        en,
+                                        "\n已解出，但原文件没删掉：{}",
+                                        "\nextracted, but could not delete source: {}",
+                                        why
+                                    )
+                                ),
+                            }
+                        } else {
+                            text
+                        };
                         Ok(text)
                     })()
                 }
@@ -965,14 +1183,16 @@ impl App {
         ui.horizontal(|ui| {
             ui.label(
                 RichText::new(self.tr("打包酱", "pakgate"))
-                    .size(22.0)
+                    .size(F_TITLE)
                     .strong()
                     .color(TEXT),
             );
             if !self.is_en() {
-                ui.label(RichText::new("pakgate").size(11.0).color(MUTED));
+                ui.add_space(S4);
+                ui.label(RichText::new("pakgate").size(F_CAPTION).color(MUTED));
             }
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                ui.spacing_mut().item_spacing.x = S8;
                 let en = self.is_en();
                 if seg_button(ui, "EN", en) && !en {
                     self.set_lang(Lang::En, ctx);
@@ -981,7 +1201,7 @@ impl App {
                     self.set_lang(Lang::Zh, ctx);
                 }
                 if !self.readonly {
-                    ui.add_space(12.0);
+                    ui.add_space(S8);
                     let double = self.prefs.door == Door::Double;
                     if seg_button(ui, self.tr("双开门", "Dual"), double) && !double {
                         self.set_door(Door::Double, ctx);
@@ -992,11 +1212,17 @@ impl App {
                 }
             });
         });
+        ui.add_space(S12);
+        let line = ui.available_rect_before_wrap();
+        ui.painter().line_segment(
+            [egui::pos2(line.min.x, line.min.y), egui::pos2(line.max.x, line.min.y)],
+            egui::Stroke::new(1.0_f32, BORDER),
+        );
+        ui.add_space(S16);
     }
 
     fn body(&mut self, ui: &mut egui::Ui, ctx: &egui::Context) {
         self.header(ui, ctx);
-        ui.add_space(2.0);
         let subtitle = if self.self_is_sfx {
             if self.self_locked {
                 self.tr(
@@ -1025,8 +1251,8 @@ impl App {
                 "Pack on the left, unpack on the right; drop files on either side.",
             )
         };
-        ui.label(RichText::new(subtitle).size(12.5).color(MUTED));
-        ui.add_space(10.0);
+        ui.label(RichText::new(subtitle).size(F_BODY).color(MUTED));
+        ui.add_space(S20);
 
         let single = self.readonly || self.prefs.door == Door::Single;
         if single {
@@ -1044,7 +1270,7 @@ impl App {
                             Mode::Pack if !self.readonly => self.pack_column(ui, true),
                             _ => self.unpack_column(ui, true),
                         }
-                        ui.add_space(10.0);
+                        ui.add_space(S16);
                         let which = if self.readonly {
                             Mode::Unpack
                         } else {
@@ -1059,15 +1285,24 @@ impl App {
             self.unpack_rect = full;
         } else {
             ui.columns(2, |cols| {
-                self.pack_rect = cols[0].max_rect();
-                self.pack_column(&mut cols[0], false);
-                self.unpack_rect = cols[1].max_rect();
-                self.unpack_column(&mut cols[1], false);
+                let margin = egui::Margin::symmetric(S8, 0.0);
+                egui::Frame::none()
+                    .inner_margin(margin)
+                    .show(&mut cols[0], |ui| {
+                        self.pack_rect = ui.max_rect();
+                        self.pack_column(ui, false);
+                    });
+                egui::Frame::none()
+                    .inner_margin(margin)
+                    .show(&mut cols[1], |ui| {
+                        self.unpack_rect = ui.max_rect();
+                        self.unpack_column(ui, false);
+                    });
             });
 
             // 两个按钮放在同一行，左右对齐，各自对应上面那一栏
-            ui.add_space(10.0);
-            let gap = 20.0;
+            ui.add_space(S16);
+            let gap = S16;
             let width = ((ui.available_width() - gap) / 2.0).max(120.0);
             ui.horizontal(|ui| {
                 ui.spacing_mut().item_spacing.x = 0.0;
@@ -1078,112 +1313,148 @@ impl App {
             self.result_block(ui);
         }
 
-        ui.add_space(12.0);
+        ui.add_space(S16);
         self.footer(ui);
     }
 
     /// 进度、状态、套娃密码框、产物详情；两种开门方式共用
     fn result_block(&mut self, ui: &mut egui::Ui) {
         let en = self.is_en();
-        ui.add_space(6.0);
         let running = matches!(self.phase, Phase::Running);
+
         if running || !matches!(self.phase, Phase::Idle) {
-            ui.add_space(8.0);
+            ui.add_space(S12);
             ui.add(
                 egui::ProgressBar::new(self.progress)
-                    .desired_height(8.0)
+                    .desired_height(10.0)
                     .fill(ACCENT)
                     .show_percentage()
                     .animate(running),
             );
         }
         if !self.status.is_empty() {
-            ui.add_space(8.0);
-            let color = match self.phase {
+            ui.add_space(S8);
+            let (symbol, color, fill) = match self.phase {
+                Phase::Failed => ("✕ ", DANGER, DANGER_BG),
+                Phase::Done => ("✓ ", ACCENT, SUCCESS_BG),
+                _ => ("◌ ", TEXT, SURFACE),
+            };
+            let stroke_color = match self.phase {
                 Phase::Failed => DANGER,
                 Phase::Done => ACCENT,
-                _ => MUTED,
+                _ => BORDER,
             };
-            ui.horizontal(|ui| {
-                ui.label(RichText::new(&self.status).size(13.0).strong().color(color));
-                if let Some(text) = self.time_text() {
-                    ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                        ui.label(RichText::new(text).size(12.0).color(MUTED));
+            egui::Frame::none()
+                .fill(fill)
+                .rounding(egui::Rounding::same(RADIUS_SM))
+                .inner_margin(egui::Margin::symmetric(S12, S8))
+                .show(ui, |ui| {
+                    let top = ui.cursor().min;
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(format!(
+                                "{symbol}{}",
+                                self.status
+                            ))
+                            .size(F_BODY)
+                            .strong()
+                            .color(color),
+                        );
+                        if let Some(text) = self.time_text() {
+                            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                                ui.label(RichText::new(text).size(F_CAPTION).color(MUTED));
+                            });
+                        }
                     });
-                }
-            });
+                    let bottom = ui.cursor().min;
+                    ui.painter().line_segment(
+                        [top + egui::vec2(3.0, 0.0), egui::pos2(top.x + 3.0, bottom.y)],
+                        egui::Stroke::new(3.0_f32, stroke_color),
+                    );
+                    if matches!(self.phase, Phase::Failed) {
+                        ui.add_space(S4);
+                        ui.label(
+                            RichText::new(self.tr(
+                                "检查包与钥匙是否配对，并确认密码是否正确。",
+                                "Check that the package and key match, and that the password is right.",
+                            ))
+                            .size(F_CAPTION)
+                            .color(MUTED),
+                        );
+                    }
+                });
         }
 
         // 套娃里某一层要密码：就地弹一个输入框，不用重来
         let mut answer: Option<Option<String>> = None;
         if let Some(ask) = self.pending_ask.as_mut() {
-            ui.add_space(10.0);
+            ui.add_space(S12);
             let mut submit = false;
             let mut cancel = false;
             egui::Frame::none()
-                .fill(CARD)
-                .rounding(8.0)
-                .inner_margin(egui::Margin::same(12.0))
+                .fill(SURFACE)
+                .stroke(egui::Stroke::new(1.0_f32, BORDER))
+                .rounding(egui::Rounding::same(RADIUS_SM))
+                .inner_margin(egui::Margin::same(S12))
                 .show(ui, |ui| {
+                    let top = ui.cursor().min;
                     ui.label(
                         RichText::new(tfmt!(
                             en,
-                            "第 {} 层（{}）要密码",
-                            "layer {} ({}) needs a password",
+                            "? 第 {} 层（{}）要密码",
+                            "? layer {} ({}) needs a password",
                             ask.layer,
                             ask.kind
                         ))
-                        .size(13.0)
+                        .size(F_BODY)
                         .strong()
                         .color(ACCENT),
                     );
-                    ui.add_space(6.0);
+                    ui.add_space(S8);
                     if ask.retry {
                         ui.label(
                             RichText::new(if en {
-                                "wrong password last time — try again"
+                                "✕ wrong password last time — try again"
                             } else {
-                                "上一次给的密码不对，再试一次"
+                                "✕ 上一次给的密码不对，再试一次"
                             })
-                            .size(11.5)
+                            .size(F_CAPTION)
                             .color(DANGER),
                         );
-                        ui.add_space(4.0);
+                        ui.add_space(S4);
                     }
-                    let resp = ui.add(
-                        egui::TextEdit::singleline(&mut ask.input)
-                            .password(true)
-                            .hint_text(if en { "then press Enter" } else { "输完按回车" })
-                            .desired_width(f32::INFINITY),
+                    let resp = field_edit(
+                        ui,
+                        &mut ask.input,
+                        if en { "then press Enter" } else { "输完按回车" },
+                        true,
                     );
                     if !resp.has_focus() && ask.input.is_empty() {
                         resp.request_focus();
                     }
-                    ui.add_space(8.0);
+                    ui.add_space(S8);
                     ui.horizontal(|ui| {
+                        ui.spacing_mut().item_spacing.x = S8;
                         let ok = !ask.input.is_empty();
-                        let go = ui.add_enabled(
-                            ok,
-                            egui::Button::new(
-                                RichText::new(if en { "Open this layer" } else { "解开这一层" })
-                                    .size(12.5)
-                                    .color(if ok { ON_ACCENT } else { MUTED }),
-                            )
-                            .fill(if ok { ACCENT } else { CARD })
-                            .min_size(Vec2::new(120.0, 28.0)),
-                        );
-                        if ui
-                            .add(
+                        let go = ui.scope(|ui| {
+                            ui.visuals_mut().widgets.inactive.weak_bg_fill =
+                                if ok { ACCENT } else { SURFACE };
+                            ui.add_enabled(
+                                ok,
                                 egui::Button::new(
-                                    RichText::new(if en { "Skip" } else { "不问了" })
-                                        .size(12.5)
-                                        .color(MUTED),
+                                    RichText::new(if en { "Open this layer" } else { "解开这一层" })
+                                        .size(F_CAPTION)
+                                        .color(if ok { ON_ACCENT } else { DISABLED_TEXT }),
                                 )
-                                .fill(CARD)
-                                .min_size(Vec2::new(76.0, 28.0)),
+                                .stroke(egui::Stroke::new(
+                                    1.0_f32,
+                                    if ok { ACCENT } else { BORDER },
+                                ))
+                                .min_size(Vec2::new(120.0, 28.0)),
                             )
-                            .clicked()
-                        {
+                        }).inner;
+                        focus_ring(ui, &go);
+                        if ghost_button(ui, if en { "Skip" } else { "不问了" }, 28.0, "").clicked() {
                             cancel = true;
                         }
                         if go.clicked()
@@ -1192,6 +1463,11 @@ impl App {
                             submit = true;
                         }
                     });
+                    let bottom = ui.cursor().min;
+                    ui.painter().line_segment(
+                        [top + egui::vec2(3.0, 0.0), egui::pos2(top.x + 3.0, bottom.y)],
+                        egui::Stroke::new(3.0_f32, ACCENT),
+                    );
                 });
             if submit {
                 answer = Some(Some(ask.input.clone()));
@@ -1214,8 +1490,8 @@ impl App {
             };
         }
         if !self.detail.is_empty() {
-            ui.add_space(6.0);
-            ui.label(RichText::new(&self.detail).size(12.0).color(TEXT));
+            ui.add_space(S8);
+            ui.label(RichText::new(&self.detail).size(F_CAPTION).color(TEXT));
         }
     }
 
@@ -1226,16 +1502,9 @@ impl App {
         );
         let hint_text = self.tr("F5 重置", "F5 reset");
         ui.horizontal(|ui| {
-            ui.label(RichText::new(footer).size(11.0).color(MUTED));
+            ui.label(RichText::new(footer).size(F_CAPTION).color(MUTED));
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                let hint = ui.add(
-                    egui::Label::new(RichText::new(hint_text).size(11.0).color(MUTED))
-                        .sense(egui::Sense::click()),
-                );
-                if hint.hovered() {
-                    ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-                }
-                if hint.clicked() {
+                if ghost_button(ui, hint_text, 28.0, "").clicked() {
                     self.reset_all();
                 }
             });
@@ -1244,9 +1513,9 @@ impl App {
 
     fn section_header(&self, ui: &mut egui::Ui, title: &str, hint: &str) {
         ui.horizontal(|ui| {
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
-            ui.add_space(6.0);
-            ui.label(RichText::new(hint).size(11.0).color(MUTED));
+            ui.label(RichText::new(title).size(F_SECTION).strong().color(TEXT));
+            ui.add_space(S8);
+            ui.label(RichText::new(hint).size(F_CAPTION).color(MUTED));
         });
     }
 
@@ -1269,15 +1538,16 @@ impl App {
         let tip = self.tr("切换打包 / 还原（← →）", "switch Pack / Unpack (← →)");
         let mut flip = false;
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = S8;
             if arrow_button(ui, "‹", tip) {
                 flip = true;
             }
-            ui.label(RichText::new(title).size(15.0).strong().color(TEXT));
+            ui.label(RichText::new(title).size(F_SECTION).strong().color(TEXT));
             if arrow_button(ui, "›", tip) {
                 flip = true;
             }
-            ui.add_space(6.0);
-            ui.label(RichText::new(hint).size(11.0).color(MUTED));
+            ui.add_space(S4);
+            ui.label(RichText::new(hint).size(F_CAPTION).color(MUTED));
         });
         if flip {
             self.single_tab = match self.single_tab {
@@ -1299,11 +1569,11 @@ impl App {
             );
             self.section_header(ui, title, hint);
         }
-        ui.add_space(8.0);
+        ui.add_space(S12);
         self.drop_zone(ui, Mode::Pack);
-        ui.add_space(6.0);
+        ui.add_space(S8);
         self.pick_row(ui, Mode::Pack);
-        ui.add_space(8.0);
+        ui.add_space(S12);
         self.password_row(ui, Mode::Pack);
         self.sfx_row(ui);
     }
@@ -1320,13 +1590,14 @@ impl App {
             );
             self.section_header(ui, title, hint);
         }
-        ui.add_space(8.0);
+        ui.add_space(S12);
         self.drop_zone(ui, Mode::Unpack);
-        ui.add_space(6.0);
+        ui.add_space(S8);
         self.pick_row(ui, Mode::Unpack);
-        ui.add_space(8.0);
+        ui.add_space(S12);
         self.password_row(ui, Mode::Unpack);
         self.deep_row(ui);
+        self.delete_row(ui);
         self.pwbook_row(ui);
     }
 
@@ -1342,30 +1613,46 @@ impl App {
             .unwrap_or(false);
         let hovered = hovering && inside;
         let (rect, response) =
-            ui.allocate_exact_size(Vec2::new(ui.available_width(), 88.0), egui::Sense::click());
-        let (bg, border) = if hovered {
-            (CARD_HOT, ACCENT)
+            ui.allocate_exact_size(Vec2::new(ui.available_width(), 96.0), egui::Sense::click());
+        let bg = if hovered { SURFACE_HOT } else { SURFACE };
+        ui.painter().rect_filled(rect, RADIUS, bg);
+        if hovered {
+            ui.painter()
+                .rect_stroke(rect, RADIUS, egui::Stroke::new(2.0_f32, ACCENT));
         } else {
-            (CARD, LINE)
-        };
-        ui.painter().rect_filled(rect, 10.0, bg);
-        ui.painter()
-            .rect_stroke(rect, 10.0, egui::Stroke::new(1.0_f32, border));
+            dashed_rect(&ui.painter(), rect.shrink(1.0), BORDER_STRONG, 1.0, 8.0);
+        }
+        if response.hovered() && !hovered {
+            ui.painter()
+                .rect_stroke(rect, RADIUS, egui::Stroke::new(1.0_f32, BORDER_STRONG));
+        }
+        focus_ring(ui, &response);
 
         let (line1, line2) = self.drop_text(which);
+        let title = if hovered {
+            self.tr("松开即可放入", "release to drop").to_string()
+        } else {
+            line1
+        };
+        let loaded = match which {
+            Mode::Pack => !self.srcs.is_empty(),
+            Mode::Unpack => self.engine.is_some() || self.key.is_some(),
+        };
+        let hot = hovered || loaded;
         ui.painter().text(
-            rect.center(),
+            rect.center() - egui::vec2(0.0, 8.0),
             egui::Align2::CENTER_CENTER,
-            line1,
-            egui::FontId::proportional(15.0),
-            TEXT,
+            title,
+            egui::FontId::proportional(F_LEAD),
+            if hot { ACCENT } else { TEXT },
         );
-
-        // 说明写在框底下，字小一号，框里只留一句主文案
-        ui.add_space(4.0);
-        ui.vertical_centered(|ui| {
-            ui.label(RichText::new(line2).size(10.5).color(MUTED));
-        });
+        ui.painter().text(
+            rect.center() + egui::vec2(0.0, 18.0),
+            egui::Align2::CENTER_CENTER,
+            line2,
+            egui::FontId::proportional(F_CAPTION),
+            if hot { ACCENT } else { MUTED },
+        );
 
         if response.hovered() {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
@@ -1546,25 +1833,28 @@ impl App {
 
     fn pick_row(&mut self, ui: &mut egui::Ui, which: Mode) {
         let running = matches!(self.phase, Phase::Running);
+        let tip = self.tr("打开系统文件选择器", "open the file picker");
         ui.horizontal(|ui| {
+            ui.spacing_mut().item_spacing.x = S8;
             ui.add_enabled_ui(!running, |ui| {
                 match which {
                     Mode::Pack => {
-                        let files = self.tr("选择文件", "choose files");
-                        if ui.link(RichText::new(files).size(12.0).color(MUTED)).clicked() {
+                        if ghost_button(ui, self.tr("选择文件", "choose files"), 28.0, tip).clicked() {
                             self.pick(Mode::Pack, false);
                         }
-                        let folder = self.tr("选择文件夹", "choose folder");
-                        if ui
-                            .link(RichText::new(folder).size(12.0).color(MUTED))
-                            .clicked()
-                        {
+                        if ghost_button(ui, self.tr("选择文件夹", "choose folder"), 28.0, tip).clicked() {
                             self.pick(Mode::Pack, true);
                         }
                     }
                     Mode::Unpack => {
-                        let text = self.tr("选择解压器 + 钥匙", "choose package + key");
-                        if ui.link(RichText::new(text).size(12.0).color(MUTED)).clicked() {
+                        if ghost_button(
+                            ui,
+                            self.tr("选择解压器 + 钥匙", "choose package + key"),
+                            28.0,
+                            tip,
+                        )
+                        .clicked()
+                        {
                             self.pick(Mode::Unpack, false);
                         }
                     }
@@ -1585,16 +1875,43 @@ impl App {
             "只解这一层，里面留着的包原样给你",
             "only this layer; nested packages are left as-is",
         );
-        ui.add_space(6.0);
+        ui.add_space(S12);
         ui.add_enabled_ui(!running, |ui| {
+            let on = self.auto_deep;
+            let cb = ui.checkbox(&mut self.auto_deep, opt_text(title, on, true));
+            focus_ring(ui, &cb);
             ui.horizontal(|ui| {
-                let on = self.auto_deep;
-                ui.checkbox(&mut self.auto_deep, opt_text(title, on, true));
+                ui.add_space(24.0);
                 ui.label(
                     RichText::new(if self.auto_deep { on_note } else { off_note })
-                        .size(11.0)
+                        .size(F_CAPTION)
                         .color(MUTED),
                 );
+            });
+        });
+    }
+
+    /// 还原时可选：解压成功后删除原文件
+    fn delete_row(&mut self, ui: &mut egui::Ui) {
+        let running = matches!(self.phase, Phase::Running);
+        let title = self.tr("解压成功后删除原文件", "Delete source after unpacking");
+        let note = self.tr(
+            "压缩包和钥匙，不进回收站 · 会记住这次选择",
+            "package and key, not to Trash · choice is remembered",
+        );
+        ui.add_space(S8);
+        ui.add_enabled_ui(!running, |ui| {
+            ui.horizontal(|ui| {
+                let color = if self.delete_src { DANGER } else { TEXT };
+                let label = RichText::new(title).size(F_BODY).color(color);
+                let cb = ui.checkbox(&mut self.delete_src, label);
+                focus_ring(ui, &cb);
+                if cb.changed() {
+                    self.prefs.delete_src = self.delete_src;
+                    self.prefs.save();
+                }
+                ui.add_space(S4);
+                ui.label(RichText::new(note).size(F_CAPTION).color(MUTED));
             });
         });
     }
@@ -1626,24 +1943,26 @@ impl App {
             "stored in plain text — don't put banking or email passwords here",
         );
         let path_note = tfmt!(en, "保存在 {}", "saved at {}", self.pwbook_path.display());
-        ui.add_space(4.0);
-        egui::CollapsingHeader::new(RichText::new(title).size(12.5).color(MUTED))
+        ui.add_space(S8);
+        let header = egui::CollapsingHeader::new(RichText::new(title).size(F_BODY).color(MUTED))
             .default_open(false)
             .show(ui, |ui| {
-                ui.add_space(4.0);
+                ui.add_space(S8);
                 let resp = ui.add(
                     egui::TextEdit::multiline(&mut self.pwbook_text)
                         .desired_rows(4)
                         .hint_text(input_hint)
                         .desired_width(f32::INFINITY),
                 );
+                focus_ring(ui, &resp);
                 if resp.changed() {
                     self.save_pwbook();
                 }
-                ui.add_space(4.0);
-                ui.label(RichText::new(path_note).size(10.5).color(MUTED));
-                ui.label(RichText::new(warning).size(10.5).color(MUTED));
+                ui.add_space(S8);
+                ui.label(RichText::new(path_note).size(F_CAPTION).color(MUTED));
+                ui.label(RichText::new(warning).size(F_CAPTION).color(MUTED));
             });
+        focus_ring(ui, &header.header_response);
     }
 
     fn password_row(&mut self, ui: &mut egui::Ui, which: Mode) {
@@ -1664,22 +1983,26 @@ impl App {
                     )
                 };
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(pw_label).size(12.0).color(MUTED));
-                    ui.add_enabled(
-                        !running,
-                        egui::TextEdit::singleline(&mut self.pack_pw)
-                            .password(true)
-                            .hint_text(hint)
-                            .desired_width(f32::INFINITY),
-                    );
+                    let tint = if self.lock { ACCENT } else { MUTED };
+                    ui.label(RichText::new(pw_label).size(F_CAPTION).color(tint));
+                    ui.add_enabled_ui(!running, |ui| {
+                        field_edit_tinted(
+                            ui,
+                            &mut self.pack_pw,
+                            hint,
+                            true,
+                            self.lock.then_some(ACCENT),
+                        );
+                    });
                 });
                 if !self.lock && !self.pack_pw.is_empty() {
+                    ui.add_space(S4);
                     ui.label(
                         RichText::new(self.tr(
-                            "这个包会被加密，打开时必须输入密码",
-                            "This package is encrypted; the password is required to open it",
+                            "✓ 这个包会被加密，打开时必须输入密码",
+                            "✓ This package is encrypted; the password is required to open it",
                         ))
-                        .size(11.0)
+                        .size(F_CAPTION)
                         .color(ACCENT),
                     );
                 }
@@ -1694,14 +2017,10 @@ impl App {
                         kind.name()
                     );
                     ui.horizontal(|ui| {
-                        ui.label(RichText::new(pw_label).size(12.0).color(MUTED));
-                        ui.add_enabled(
-                            !running,
-                            egui::TextEdit::singleline(&mut self.unpack_pw)
-                                .password(true)
-                                .hint_text(hint)
-                                .desired_width(f32::INFINITY),
-                        );
+                        ui.label(RichText::new(pw_label).size(F_CAPTION).color(MUTED));
+                        ui.add_enabled_ui(!running, |ui| {
+                            field_edit(ui, &mut self.unpack_pw, &hint, true);
+                        });
                     });
                     let note = if en {
                         format!(
@@ -1717,7 +2036,8 @@ impl App {
                             kind.why_slow()
                         )
                     };
-                    ui.label(RichText::new(note).size(11.0).color(MUTED));
+                    ui.add_space(S4);
+                    ui.label(RichText::new(note).size(F_CAPTION).color(MUTED));
                     return;
                 }
                 // 不上锁的包：没密码就直接解，有密码就显示密码框
@@ -1735,14 +2055,10 @@ impl App {
                             return;
                         }
                         ui.horizontal(|ui| {
-                            ui.label(RichText::new(pw_label).size(12.0).color(ACCENT));
-                            ui.add_enabled(
-                                !running,
-                                egui::TextEdit::singleline(&mut self.unpack_pw)
-                                    .password(true)
-                                    .hint_text(plain_pw_hint)
-                                    .desired_width(f32::INFINITY),
-                            );
+                            ui.label(RichText::new(pw_label).size(F_CAPTION).color(ACCENT));
+                            ui.add_enabled_ui(!running, |ui| {
+                                field_edit(ui, &mut self.unpack_pw, plain_pw_hint, true);
+                            });
                         });
                         return;
                     }
@@ -1752,21 +2068,17 @@ impl App {
                 }
                 if !self.key_needs_password {
                     ui.label(
-                        RichText::new(self.tr("这把钥匙没有密码", "this key has no password"))
-                            .size(11.5)
+                        RichText::new(self.tr("✓ 这把钥匙没有密码", "✓ this key has no password"))
+                            .size(F_CAPTION)
                             .color(MUTED),
                     );
                     return;
                 }
                 ui.horizontal(|ui| {
-                    ui.label(RichText::new(pw_label).size(12.0).color(ACCENT));
-                    ui.add_enabled(
-                        !running,
-                        egui::TextEdit::singleline(&mut self.unpack_pw)
-                            .password(true)
-                            .hint_text(key_pw_hint)
-                            .desired_width(f32::INFINITY),
-                    );
+                    ui.label(RichText::new(pw_label).size(F_CAPTION).color(ACCENT));
+                    ui.add_enabled_ui(!running, |ui| {
+                        field_edit(ui, &mut self.unpack_pw, key_pw_hint, true);
+                    });
                 });
             }
         }
@@ -1793,24 +2105,29 @@ impl App {
             "普通数据门，需要用本程序打开",
             "plain data — open it with pakgate",
         );
-        ui.add_space(6.0);
+        ui.add_space(S12);
         ui.add_enabled_ui(!running, |ui| {
+            let lock_on = self.lock;
+            let cb = ui.checkbox(&mut self.lock, opt_text(lock_title, lock_on, true));
+            focus_ring(ui, &cb);
             ui.horizontal(|ui| {
-                let lock_on = self.lock;
-                ui.checkbox(&mut self.lock, opt_text(lock_title, lock_on, true));
+                ui.add_space(24.0);
                 ui.label(
                     RichText::new(if self.lock { lock_on_note } else { lock_off_note })
-                        .size(11.0)
+                        .size(F_CAPTION)
                         .color(MUTED),
                 );
             });
             if self.lock {
+                ui.add_space(S8);
+                let sfx_on = self.sfx;
+                let cb = ui.checkbox(&mut self.sfx, opt_text(sfx_title, sfx_on, true));
+                focus_ring(ui, &cb);
                 ui.horizontal(|ui| {
-                    let sfx_on = self.sfx;
-                    ui.checkbox(&mut self.sfx, opt_text(sfx_title, sfx_on, true));
+                    ui.add_space(24.0);
                     ui.label(
                         RichText::new(if self.sfx { sfx_on_note } else { sfx_off_note })
-                            .size(11.0)
+                            .size(F_CAPTION)
                             .color(MUTED),
                     );
                 });
@@ -1850,54 +2167,94 @@ impl App {
                 Mode::Unpack => self.tr("开！", "OPEN!"),
             }
         };
-        // 大字按钮自己画：egui 的 Button 会让文字跟着父布局对齐，
-        // 单开门那一栏是靠左布局，字会被挤到左边、下缘还会切掉
-        let (fill, stroke, color, size) = if busy {
-            (CARD, egui::Stroke::new(1.0_f32, LINE), MUTED, 18.0)
+        // 大字主按钮自己画：egui 的 Button 会让文字跟着父布局对齐，
+        // 单开门那一栏是靠左布局，字会被挤到左边、下缘还会切掉。
+        // 0.1.6：实心品牌绿 + 五种状态（默认/悬停/按下/禁用/键盘焦点）+ 结果副文案。
+        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 64.0), egui::Sense::click());
+        let hovered = enabled && resp.hovered();
+        let pressed = enabled && resp.is_pointer_button_down_on();
+        let (fill, stroke, color, size, sub_color) = if busy {
+            (
+                SURFACE,
+                egui::Stroke::new(1.0_f32, BORDER),
+                TEXT,
+                18.0,
+                MUTED,
+            )
         } else if enabled {
             (
-                Color32::from_rgb(16, 36, 27),
-                egui::Stroke::new(1.2_f32, ACCENT),
-                ACCENT,
-                30.0,
+                if pressed {
+                    ACCENT_PRESSED
+                } else if hovered {
+                    ACCENT_HOVER
+                } else {
+                    ACCENT
+                },
+                egui::Stroke::new(1.0_f32, egui::Color32::TRANSPARENT),
+                ON_ACCENT,
+                F_HERO,
+                Color32::from_rgb(6, 62, 38),
             )
         } else {
             (
-                CARD,
-                egui::Stroke::new(1.0_f32, LINE),
-                Color32::from_rgb(0, 118, 74),
-                30.0,
+                SURFACE,
+                egui::Stroke::new(1.0_f32, BORDER),
+                DISABLED_TEXT,
+                F_HERO,
+                MUTED,
             )
         };
-        let (rect, resp) = ui.allocate_exact_size(Vec2::new(width, 62.0), egui::Sense::click());
-        let hovered = enabled && resp.hovered();
-        let fill = if hovered {
-            Color32::from_rgb(22, 54, 37)
-        } else {
-            fill
-        };
         let painter = ui.painter();
-        painter.rect(rect, 6.0, fill, stroke);
+        painter.rect(rect, RADIUS, fill, stroke);
+        let sub = if busy {
+            self.tr("正在处理，完成后会显示结果", "working — the result appears here")
+        } else if ready {
+            match which {
+                Mode::Pack => self.tr(
+                    "打包 · 把选中的内容封成一扇门",
+                    "Pack · seal the selection into a door",
+                ),
+                Mode::Unpack => self.tr(
+                    "还原 · 把门打开，取回里面的内容",
+                    "Unpack · open the door and get the contents back",
+                ),
+            }
+        } else {
+            match which {
+                Mode::Pack => self.tr(
+                    "先把文件或文件夹拖进上面的框里",
+                    "drop files or folders into the box above first",
+                ),
+                Mode::Unpack => self.tr(
+                    "先把包和钥匙拖进上面的框里",
+                    "drop the package and key into the box above first",
+                ),
+            }
+        };
         painter.text(
-            rect.center(),
+            rect.center() - egui::vec2(0.0, 10.0),
             egui::Align2::CENTER_CENTER,
             label,
             egui::FontId::proportional(size),
             color,
         );
+        painter.text(
+            rect.center() + egui::vec2(0.0, 20.0),
+            egui::Align2::CENTER_CENTER,
+            sub,
+            egui::FontId::proportional(F_CAPTION),
+            sub_color,
+        );
+        if resp.has_focus() {
+            painter.rect_stroke(
+                rect.expand(2.0),
+                egui::Rounding::same(RADIUS + 2.0),
+                egui::Stroke::new(2.0_f32, FOCUS_RING),
+            );
+        }
         if hovered {
             ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
         }
-        let hint = match which {
-            Mode::Pack => self.tr(
-                "先把文件或文件夹拖进上面的框里",
-                "drop files or folders into the box above first",
-            ),
-            Mode::Unpack => self.tr(
-                "先把包和钥匙拖进上面的框里",
-                "drop the package and key into the box above first",
-            ),
-        };
         if !busy {
             let tip = if ready {
                 match which {
@@ -1911,7 +2268,7 @@ impl App {
                     ),
                 }
             } else {
-                hint
+                sub
             };
             resp.clone().on_hover_text(tip);
         }
